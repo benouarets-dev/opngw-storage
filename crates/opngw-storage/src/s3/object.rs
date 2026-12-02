@@ -1,0 +1,495 @@
+//! Object operations: put, get and head (ranges, conditions), delete, copy.
+
+use axum::body::Body;
+use axum::response::Response;
+use bytes::Bytes;
+use http::{Method, StatusCode};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+use super::{Ctx, MAX_OBJECT, S3Error, body, http_date, iso, multipart, parse_http_date, xml};
+use crate::blob::DataKey;
+use crate::meta::{Condition, Headers, Object};
+use crate::store::{Storage, now_millis};
+use crate::xml::escape;
+
+/// Headers stored with an object and returned on reads.
+const STORED: [&str; 6] = [
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-type",
+    "expires",
+];
+/// Largest total size of `x-amz-meta-*` names and values (as S3).
+const MAX_METADATA: usize = 2048;
+
+pub(super) async fn dispatch(
+    ctx: &Ctx,
+    bucket: &str,
+    key: &str,
+    body: Body,
+) -> Result<Response, S3Error> {
+    let copy = ctx.headers.contains_key("x-amz-copy-source");
+    match ctx.method {
+        Method::GET if ctx.has("uploadId") => multipart::list_parts(ctx, bucket, key).await,
+        Method::GET | Method::HEAD => get(ctx, bucket, key).await,
+        Method::PUT if ctx.has("partNumber") || ctx.has("uploadId") => {
+            if copy {
+                Err(S3Error::NotImplemented(
+                    "UploadPartCopy is not supported".to_owned(),
+                ))
+            } else {
+                multipart::upload_part(ctx, bucket, key, body).await
+            }
+        }
+        Method::PUT if copy => self::copy(ctx, bucket, key).await,
+        Method::PUT => put(ctx, bucket, key, body).await,
+        Method::POST if ctx.has("uploads") => multipart::create(ctx, bucket, key).await,
+        Method::POST if ctx.has("uploadId") => multipart::complete(ctx, bucket, key, body).await,
+        Method::DELETE if ctx.has("uploadId") => multipart::abort(ctx, bucket, key).await,
+        Method::DELETE => delete(ctx, bucket, key).await,
+        _ => Err(S3Error::MethodNotAllowed),
+    }
+}
+
+/// Headers of a write that are stored with the object.
+pub(super) fn stored_headers(ctx: &Ctx) -> Result<Headers, S3Error> {
+    let mut headers = Headers::new();
+    for name in STORED {
+        if let Some(value) = ctx.header(name) {
+            // `aws-chunked` describes the request body, not the object.
+            let value = if name == "content-encoding" {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.eq_ignore_ascii_case("aws-chunked") && !v.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                value.to_owned()
+            };
+            if !value.is_empty() {
+                headers.insert(name.to_owned(), value);
+            }
+        }
+    }
+    let mut size = 0;
+    for (name, value) in &ctx.headers {
+        let name = name.as_str();
+        if name.starts_with("x-amz-meta-") {
+            let value = value.to_str().map_err(|_| {
+                S3Error::InvalidArgument("metadata values must be ASCII".to_owned())
+            })?;
+            size += name.len() - "x-amz-meta-".len() + value.len();
+            headers.insert(name.to_owned(), value.to_owned());
+        }
+    }
+    if size > MAX_METADATA {
+        return Err(S3Error::MetadataTooLarge);
+    }
+    Ok(headers)
+}
+
+/// `If-Match` / `If-None-Match` of a write.
+pub(super) fn write_condition(ctx: &Ctx, bucket: &crate::Bucket) -> Condition {
+    Condition {
+        if_match: ctx.header("if-match").map(|v| unquote(v).to_owned()),
+        if_absent: ctx.header("if-none-match").is_some_and(|v| v.trim() == "*"),
+        quota: ctx.storage.quota(bucket),
+    }
+}
+
+/// No condition but the tenant's quota (copies).
+fn quota_only(ctx: &Ctx, bucket: &crate::Bucket) -> Condition {
+    Condition {
+        quota: ctx.storage.quota(bucket),
+        ..Condition::default()
+    }
+}
+
+fn unquote(etag: &str) -> &str {
+    let etag = etag.trim();
+    let etag = etag.strip_prefix("W/").unwrap_or(etag);
+    etag.trim_matches('"')
+}
+
+fn etag_matches(list: &str, etag: &str) -> bool {
+    list.split(',')
+        .map(unquote)
+        .any(|candidate| candidate == "*" || candidate == etag)
+}
+
+async fn put(ctx: &Ctx, bucket: &str, key: &str, body: Body) -> Result<Response, S3Error> {
+    let bucket = ctx.bucket(bucket, true)?;
+    let headers = stored_headers(ctx)?;
+    let condition = write_condition(ctx, &bucket);
+    let received = body::blob(ctx, &bucket.key, body, MAX_OBJECT).await?;
+    let etag = crate::hex(&received.written.md5);
+    let object = Object {
+        key: key.to_owned(),
+        size: received.written.size,
+        etag: etag.clone(),
+        headers,
+        blobs: vec![(received.written.id, received.written.size)],
+        modified: now_millis(),
+    };
+    let replaced = match ctx
+        .storage
+        .meta
+        .put_object(&bucket.name, &object, &condition)
+        .await
+    {
+        Ok(replaced) => replaced,
+        Err(error) => {
+            ctx.storage.release(vec![received.written.id]).await;
+            return Err(error.into());
+        }
+    };
+    drop(received.hold);
+    ctx.storage.release(replaced).await;
+    let mut response = Response::builder().header(http::header::ETAG, format!("\"{etag}\""));
+    if let Some((algorithm, value)) = received.checksum {
+        response = response.header(algorithm.header(), value);
+    }
+    Ok(response.body(Body::empty()).unwrap_or_default())
+}
+
+/// A single byte range `bytes=a-b`, `bytes=a-` or `bytes=-n` of an object of `size` bytes.
+fn range(header: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
+    let Some(spec) = header.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    // Several ranges are not supported; S3 then sends the whole object.
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let (first, last) = spec.split_once('-').ok_or(S3Error::InvalidRange { size })?;
+    let parse = |t: &str| {
+        t.trim()
+            .parse::<u64>()
+            .map_err(|_| S3Error::InvalidRange { size })
+    };
+    let (start, end) = match (first.trim().is_empty(), last.trim().is_empty()) {
+        (true, false) => {
+            let suffix = parse(last)?;
+            if suffix == 0 {
+                return Err(S3Error::InvalidRange { size });
+            }
+            (size.saturating_sub(suffix), size)
+        }
+        (false, true) => (parse(first)?, size),
+        (false, false) => {
+            let (start, last) = (parse(first)?, parse(last)?);
+            if last < start {
+                return Ok(None);
+            }
+            (start, (last + 1).min(size))
+        }
+        (true, true) => return Err(S3Error::InvalidRange { size }),
+    };
+    if start >= size {
+        return Err(S3Error::InvalidRange { size });
+    }
+    Ok(Some((start, end)))
+}
+
+/// Evaluates `If-Match`, `If-Unmodified-Since`, `If-None-Match` and `If-Modified-Since` with
+/// these header names (plain or `x-amz-copy-source-if-…`).
+fn preconditions(
+    ctx: &Ctx,
+    prefix: &str,
+    object: &Object,
+    not_modified: S3Error,
+) -> Result<(), S3Error> {
+    let header = |name: &str| ctx.header(&format!("{prefix}{name}"));
+    let seconds = object.modified.div_euclid(1000);
+    if let Some(list) = header("if-match") {
+        if !etag_matches(list, &object.etag) {
+            return Err(S3Error::PreconditionFailed);
+        }
+    } else if let Some(since) = header("if-unmodified-since").and_then(parse_http_date)
+        && seconds > since
+    {
+        return Err(S3Error::PreconditionFailed);
+    }
+    if let Some(list) = header("if-none-match") {
+        if etag_matches(list, &object.etag) {
+            return Err(not_modified);
+        }
+    } else if let Some(since) = header("if-modified-since").and_then(parse_http_date)
+        && seconds <= since
+    {
+        return Err(not_modified);
+    }
+    Ok(())
+}
+
+async fn get(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
+    let bucket = ctx.bucket(bucket, false)?;
+    if ctx.has("partNumber") {
+        return Err(S3Error::NotImplemented(
+            "partNumber is not supported".to_owned(),
+        ));
+    }
+    if ctx.query("versionId").is_some_and(|v| v != "null") {
+        return Err(S3Error::NotImplemented(
+            "versioning is not enabled".to_owned(),
+        ));
+    }
+    let object = ctx
+        .storage
+        .meta
+        .object(&bucket.name, key)
+        .await?
+        .ok_or(S3Error::NoSuchKey)?;
+    let last_modified = http_date(object.modified);
+    preconditions(
+        ctx,
+        "",
+        &object,
+        S3Error::NotModified {
+            etag: object.etag.clone(),
+            last_modified: last_modified.clone(),
+        },
+    )?;
+    let range = match ctx.header("range") {
+        Some(header) => range(header, object.size)?,
+        None => None,
+    };
+    let (start, end) = range.unwrap_or((0, object.size));
+    let mut response = Response::builder()
+        .status(if range.is_some() {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
+        .header(http::header::CONTENT_LENGTH, end - start)
+        .header(http::header::ETAG, format!("\"{}\"", object.etag))
+        .header(http::header::LAST_MODIFIED, last_modified)
+        .header(http::header::ACCEPT_RANGES, "bytes");
+    if range.is_some() {
+        response = response.header(
+            http::header::CONTENT_RANGE,
+            format!("bytes {start}-{}/{}", end.saturating_sub(1), object.size),
+        );
+    }
+    if !object.headers.contains_key("content-type") {
+        response = response.header(http::header::CONTENT_TYPE, "application/octet-stream");
+    }
+    for (name, value) in &object.headers {
+        let overridden = ctx.query(&format!("response-{name}"));
+        response = response.header(name.as_str(), overridden.unwrap_or(value));
+    }
+    for name in STORED {
+        if !object.headers.contains_key(name)
+            && let Some(value) = ctx.query(&format!("response-{name}"))
+        {
+            response = response.header(name, value);
+        }
+    }
+    if ctx.method == Method::HEAD {
+        return Ok(response.body(Body::empty()).unwrap_or_default());
+    }
+    let stream = read(ctx.storage.clone(), bucket.key, object.blobs, (start, end));
+    Ok(response.body(Body::from_stream(stream)).unwrap_or_default())
+}
+
+/// Streams bytes `start..end` of an object made of `blobs`.
+pub(super) fn read(
+    storage: std::sync::Arc<Storage>,
+    key: DataKey,
+    blobs: Vec<(uuid::Uuid, u64)>,
+    (start, end): (u64, u64),
+) -> ReceiverStream<std::io::Result<Bytes>> {
+    let (tx, rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        let mut offset = 0u64;
+        for (id, size) in blobs {
+            let (from, to) = (start.max(offset), end.min(offset + size));
+            if from < to {
+                match storage
+                    .blobs
+                    .read(&key, id, size, (from - offset, to - offset), &tx)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        tracing::error!(%id, %error, "reading a blob failed");
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
+                }
+            }
+            offset += size;
+        }
+    });
+    ReceiverStream::new(rx)
+}
+
+async fn delete(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
+    let bucket = ctx.bucket(bucket, true)?;
+    let blobs = ctx.storage.meta.delete_object(&bucket.name, key).await?;
+    ctx.storage.release(blobs).await;
+    Ok(super::empty(StatusCode::NO_CONTENT))
+}
+
+/// `/bucket/key` (or without the leading slash) of `x-amz-copy-source`.
+fn copy_source(header: &str) -> Result<(String, String), S3Error> {
+    let (path, query) = header.split_once('?').unwrap_or((header, ""));
+    if query
+        .split('&')
+        .any(|p| p.starts_with("versionId=") && p != "versionId=null")
+    {
+        return Err(S3Error::NotImplemented(
+            "versioning is not enabled".to_owned(),
+        ));
+    }
+    let path =
+        String::from_utf8(crate::sigv4::percent_decode(path)).map_err(|_| S3Error::InvalidUri)?;
+    let path = path.strip_prefix('/').unwrap_or(&path);
+    let (bucket, key) = path.split_once('/').ok_or_else(|| {
+        S3Error::InvalidArgument("x-amz-copy-source must be /bucket/key".to_owned())
+    })?;
+    if bucket.is_empty() || key.is_empty() {
+        return Err(S3Error::InvalidArgument(
+            "x-amz-copy-source must be /bucket/key".to_owned(),
+        ));
+    }
+    Ok((bucket.to_owned(), key.to_owned()))
+}
+
+async fn copy(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
+    let (source_bucket, source_key) = copy_source(ctx.header("x-amz-copy-source").unwrap_or(""))?;
+    let source_bucket = ctx.bucket(&source_bucket, false)?;
+    let target = ctx.bucket(bucket, true)?;
+    let source = ctx
+        .storage
+        .meta
+        .object(&source_bucket.name, &source_key)
+        .await?
+        .ok_or(S3Error::NoSuchKey)?;
+    preconditions(
+        ctx,
+        "x-amz-copy-source-",
+        &source,
+        S3Error::PreconditionFailed,
+    )?;
+    let replace = match ctx.header("x-amz-metadata-directive").unwrap_or("COPY") {
+        "COPY" => false,
+        "REPLACE" => true,
+        _ => {
+            return Err(S3Error::InvalidArgument(
+                "unknown metadata directive".to_owned(),
+            ));
+        }
+    };
+    if !replace && source_bucket.name == target.name && source_key == key {
+        return Err(S3Error::InvalidRequest(
+            "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata.".to_owned(),
+        ));
+    }
+    if source.size > MAX_OBJECT {
+        return Err(S3Error::InvalidRequest(
+            "The specified copy source is larger than the maximum allowable size for a copy source"
+                .to_owned(),
+        ));
+    }
+    let headers = if replace {
+        stored_headers(ctx)?
+    } else {
+        source.headers.clone()
+    };
+    // Re-encrypted under the target bucket's key: buckets never share blobs.
+    let mut writer = ctx.storage.blobs.create(&target.key).await?;
+    let hold = ctx.storage.hold(writer.id());
+    let mut stream = read(
+        ctx.storage.clone(),
+        source_bucket.key,
+        source.blobs,
+        (0, source.size),
+    );
+    let mut failed = None;
+    while let Some(piece) = tokio_stream::StreamExt::next(&mut stream).await {
+        match piece {
+            Ok(piece) => {
+                if let Err(error) = writer.write(&piece).await {
+                    failed = Some(error);
+                    break;
+                }
+            }
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        }
+    }
+    if let Some(error) = failed {
+        writer.discard().await;
+        return Err(error.into());
+    }
+    let written = writer.finish().await?;
+    let object = Object {
+        key: key.to_owned(),
+        size: written.size,
+        etag: crate::hex(&written.md5),
+        headers,
+        blobs: vec![(written.id, written.size)],
+        modified: now_millis(),
+    };
+    let replaced = match ctx
+        .storage
+        .meta
+        .put_object(&target.name, &object, &quota_only(ctx, &target))
+        .await
+    {
+        Ok(replaced) => replaced,
+        Err(error) => {
+            ctx.storage.release(vec![written.id]).await;
+            return Err(error.into());
+        }
+    };
+    drop(hold);
+    ctx.storage.release(replaced).await;
+    Ok(xml(format!(
+        "<CopyObjectResult><LastModified>{}</LastModified><ETag>&quot;{}&quot;</ETag></CopyObjectResult>",
+        iso(object.modified),
+        escape(&object.etag)
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(range("bytes=0-9", 100), Ok(Some((0, 10))));
+        assert_eq!(range("bytes=90-", 100), Ok(Some((90, 100))));
+        assert_eq!(range("bytes=-10", 100), Ok(Some((90, 100))));
+        assert_eq!(range("bytes=-200", 100), Ok(Some((0, 100))));
+        assert_eq!(range("bytes=50-500", 100), Ok(Some((50, 100))));
+        assert_eq!(
+            range("bytes=100-", 100),
+            Err(S3Error::InvalidRange { size: 100 })
+        );
+        assert_eq!(range("bytes=0-1,5-6", 100), Ok(None));
+        assert_eq!(range("items=0-1", 100), Ok(None));
+    }
+
+    #[test]
+    fn etags_and_copy_sources() {
+        assert!(etag_matches("\"abc\", \"def\"", "def"));
+        assert!(etag_matches("W/\"abc\"", "abc"));
+        assert!(etag_matches("*", "abc"));
+        assert!(!etag_matches("\"abc\"", "abd"));
+        assert_eq!(
+            copy_source("/photos/a%20b.jpg?versionId=null").ok(),
+            Some(("photos".to_owned(), "a b.jpg".to_owned()))
+        );
+        assert!(copy_source("photos").is_err());
+        assert!(copy_source("photos/a?versionId=3").is_err());
+    }
+}

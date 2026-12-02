@@ -1,0 +1,27 @@
+# Fuzz targets for the parsers (PLAN §13), run by scripts/check.sh with cargo-fuzz (nightly).
+# Standalone workspace: libFuzzer needs nightly and must not affect the main workspace.
+[workspace]
+
+[package]
+name = "opngw-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+opngw-storage = { path = "../crates/opngw-storage" }
+http = "1"
+serde_json = "1"
+time = "0.3"
+
+[[bin]]
+name = "s3"
+path = "fuzz_targets/s3.rs"
+test = false
+doc = false
+bench = false

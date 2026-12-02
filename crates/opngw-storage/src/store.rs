@@ -1,0 +1,308 @@
+//! The storage engine: buckets and access keys from the control plane, metadata and blobs.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use uuid::Uuid;
+
+use crate::blob::{Blobs, DataKey};
+use crate::meta::{Meta, MetaError};
+
+/// Engine errors.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    /// Metadata failed.
+    #[error(transparent)]
+    Meta(#[from] MetaError),
+    /// Blob files failed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// A bucket as the control plane hands it over.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Bucket {
+    /// Id in the control plane; a bucket removed and created again under the same name gets a
+    /// new one (and starts empty).
+    pub id: Uuid,
+    /// Name, unique per installation.
+    pub name: String,
+    /// Owning tenant.
+    pub tenant: Uuid,
+    /// Data key encrypting its objects.
+    pub key: DataKey,
+}
+
+impl std::fmt::Debug for Bucket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bucket")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An access key as the control plane hands it over.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessKey {
+    /// Access key id.
+    pub id: String,
+    /// Secret access key.
+    pub secret: String,
+    /// Owning tenant.
+    pub tenant: Uuid,
+    /// Buckets it may use; empty means all of the tenant's.
+    pub buckets: Vec<String>,
+    /// Whether it may write (otherwise read and list only).
+    pub write: bool,
+}
+
+impl std::fmt::Debug for AccessKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessKey")
+            .field("id", &self.id)
+            .field("tenant", &self.tenant)
+            .field("buckets", &self.buckets)
+            .field("write", &self.write)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AccessKey {
+    /// Whether the key may use `bucket` (for writing if `write`).
+    #[must_use]
+    pub fn allows(&self, bucket: &Bucket, write: bool) -> bool {
+        bucket.tenant == self.tenant
+            && (self.buckets.is_empty() || self.buckets.contains(&bucket.name))
+            && (self.write || !write)
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    buckets: HashMap<String, Bucket>,
+    keys: HashMap<String, AccessKey>,
+    /// Creation time of each bucket on this node (Unix milliseconds).
+    created: HashMap<String, i64>,
+    /// Bytes each tenant may store; tenants not listed have no limit.
+    quotas: HashMap<Uuid, u64>,
+}
+
+/// A storage node's engine.
+#[derive(Debug)]
+pub struct Storage {
+    pub(crate) meta: Meta,
+    pub(crate) blobs: Blobs,
+    state: RwLock<State>,
+    /// Blobs written but not yet recorded in the metadata (garbage collection skips them).
+    pending: Mutex<HashSet<Uuid>>,
+}
+
+/// Keeps a freshly written blob from garbage collection until it is recorded.
+#[derive(Debug)]
+pub(crate) struct Hold {
+    storage: Arc<Storage>,
+    id: Uuid,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.storage
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+pub(crate) fn now_millis() -> i64 {
+    let now = time::OffsetDateTime::now_utc();
+    i64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
+}
+
+impl Storage {
+    /// Opens the data directory: metadata in `meta.db`, blobs beside it. Blobs nothing refers
+    /// to (from interrupted writes or removed buckets) are removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns metadata or I/O errors.
+    pub async fn open(dir: &Path) -> Result<Arc<Self>, StorageError> {
+        tokio::fs::create_dir_all(dir).await?;
+        let storage = Arc::new(Self {
+            meta: Meta::open(&dir.join("meta.db")).await?,
+            blobs: Blobs::open(dir).await?,
+            state: RwLock::new(State::default()),
+            pending: Mutex::new(HashSet::new()),
+        });
+        let removed = storage.collect_garbage().await?;
+        if removed > 0 {
+            tracing::info!(removed, "removed unreferenced blobs");
+        }
+        Ok(storage)
+    }
+
+    /// Makes the buckets and access keys these. Removed buckets are deleted with their objects.
+    ///
+    /// # Errors
+    ///
+    /// Returns metadata or I/O errors.
+    pub async fn sync(
+        &self,
+        buckets: Vec<Bucket>,
+        keys: Vec<AccessKey>,
+    ) -> Result<(), StorageError> {
+        let names: Vec<(String, Uuid)> = buckets.iter().map(|b| (b.name.clone(), b.id)).collect();
+        let removed = self.meta.set_buckets(&names, now_millis()).await?;
+        let created = self.meta.bucket_times().await?;
+        {
+            let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            state.buckets = buckets.into_iter().map(|b| (b.name.clone(), b)).collect();
+            state.keys = keys.into_iter().map(|k| (k.id.clone(), k)).collect();
+            state.created = created.into_iter().collect();
+        }
+        if removed {
+            self.collect_garbage().await?;
+        }
+        Ok(())
+    }
+
+    /// Aborts multipart uploads older than `max_age` (abandoned by their clients) and removes
+    /// their parts; returns how many.
+    ///
+    /// # Errors
+    ///
+    /// Returns metadata or I/O errors.
+    pub async fn expire_uploads(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Result<usize, StorageError> {
+        let age = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
+        let ids = self
+            .meta
+            .uploads_before(now_millis().saturating_sub(age))
+            .await?;
+        let mut expired = 0;
+        for id in ids {
+            match self.meta.abort(&id).await {
+                Ok(blobs) => {
+                    self.release(blobs).await;
+                    expired += 1;
+                }
+                Err(MetaError::NoSuchUpload) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Removes blobs nothing refers to; returns how many.
+    ///
+    /// # Errors
+    ///
+    /// Returns metadata or I/O errors.
+    pub async fn collect_garbage(&self) -> Result<usize, StorageError> {
+        // Disk first: a blob finished later is not considered; one listed is either still
+        // pending or already recorded when the references are read afterwards.
+        let on_disk = self.blobs.ids().await?;
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let referenced = self.meta.referenced().await?;
+        let mut removed = 0;
+        for id in on_disk {
+            if !referenced.contains(&id) && !pending.contains(&id) {
+                self.blobs.remove(id).await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn hold(self: &Arc<Self>, id: Uuid) -> Hold {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id);
+        Hold {
+            storage: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// Removes blobs no longer referenced; failures are logged (garbage collection retries).
+    pub(crate) async fn release(&self, blobs: Vec<Uuid>) {
+        for id in blobs {
+            if let Err(error) = self.blobs.remove(id).await {
+                tracing::warn!(%id, %error, "removing a blob failed");
+            }
+        }
+    }
+
+    pub(crate) fn key(&self, id: &str) -> Option<AccessKey> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys
+            .get(id)
+            .cloned()
+    }
+
+    /// Sets the bytes each tenant may store (objects and unfinished uploads); tenants not listed
+    /// have no limit. Writes that would pass the limit are refused (`QuotaExceeded`).
+    pub fn set_quotas(&self, quotas: HashMap<Uuid, u64>) {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .quotas = quotas;
+    }
+
+    /// The quota of a bucket's tenant, with the names of all its buckets.
+    pub(crate) fn quota(&self, bucket: &Bucket) -> Option<crate::meta::Quota> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let bytes = *state.quotas.get(&bucket.tenant)?;
+        Some(crate::meta::Quota {
+            buckets: state
+                .buckets
+                .values()
+                .filter(|b| b.tenant == bucket.tenant)
+                .map(|b| b.name.clone())
+                .collect(),
+            bytes,
+        })
+    }
+
+    pub(crate) fn bucket(&self, name: &str) -> Option<Bucket> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .buckets
+            .get(name)
+            .cloned()
+    }
+
+    pub(crate) fn created(&self) -> HashMap<String, i64> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .created
+            .clone()
+    }
+
+    /// The buckets a key may see, by name.
+    pub(crate) fn visible(&self, key: &AccessKey) -> Vec<Bucket> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let mut buckets: Vec<Bucket> = state
+            .buckets
+            .values()
+            .filter(|b| key.allows(b, false))
+            .cloned()
+            .collect();
+        buckets.sort_by(|a, b| a.name.cmp(&b.name));
+        buckets
+    }
+}
