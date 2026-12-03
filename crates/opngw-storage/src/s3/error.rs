@@ -40,6 +40,10 @@ pub enum S3Error {
     NoSuchKey,
     #[error("The specified upload does not exist.")]
     NoSuchUpload,
+    #[error("The specified version does not exist.")]
+    NoSuchVersion,
+    #[error("The lifecycle configuration does not exist.")]
+    NoSuchLifecycleConfiguration,
     #[error(
         "One or more of the specified parts could not be found or its entity tag did not match."
     )]
@@ -98,6 +102,8 @@ impl S3Error {
             Self::NoSuchBucket => "NoSuchBucket",
             Self::NoSuchKey => "NoSuchKey",
             Self::NoSuchUpload => "NoSuchUpload",
+            Self::NoSuchVersion => "NoSuchVersion",
+            Self::NoSuchLifecycleConfiguration => "NoSuchLifecycleConfiguration",
             Self::InvalidPart => "InvalidPart",
             Self::InvalidPartOrder => "InvalidPartOrder",
             Self::EntityTooSmall => "EntityTooSmall",
@@ -127,7 +133,11 @@ impl S3Error {
             | Self::SignatureDoesNotMatch
             | Self::RequestTimeTooSkewed
             | Self::QuotaExceeded => StatusCode::FORBIDDEN,
-            Self::NoSuchBucket | Self::NoSuchKey | Self::NoSuchUpload => StatusCode::NOT_FOUND,
+            Self::NoSuchBucket
+            | Self::NoSuchKey
+            | Self::NoSuchUpload
+            | Self::NoSuchVersion
+            | Self::NoSuchLifecycleConfiguration => StatusCode::NOT_FOUND,
             Self::MissingContentLength => StatusCode::LENGTH_REQUIRED,
             Self::InvalidRange { .. } => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::PreconditionFailed => StatusCode::PRECONDITION_FAILED,

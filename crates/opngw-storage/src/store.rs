@@ -170,7 +170,8 @@ impl Storage {
     }
 
     /// Aborts multipart uploads older than `max_age` (abandoned by their clients) and removes
-    /// their parts; returns how many.
+    /// their parts, then applies the buckets' lifecycle rules ([`Storage::apply_lifecycle`]);
+    /// returns how many uploads, objects and versions it removed.
     ///
     /// # Errors
     ///
@@ -195,7 +196,63 @@ impl Storage {
                 Err(e) => return Err(e.into()),
             }
         }
+        // Storage nodes call this periodically: the lifecycle rules run with it, so nodes need
+        // no new task to apply them.
+        expired += self.apply_lifecycle().await?;
         Ok(expired)
+    }
+
+    /// Applies the buckets' lifecycle rules once (ADR-0105 of opngw, the S3 subset in
+    /// [`crate::meta::LifecycleRule`]): expires current objects (behind a delete marker where
+    /// versioning is on), removes noncurrent versions and aborts old multipart uploads, up to
+    /// 1000 of each per rule and pass. Returns how many objects, versions and uploads it removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns metadata errors.
+    pub async fn apply_lifecycle(&self) -> Result<usize, StorageError> {
+        let now = now_millis();
+        let mut removed = 0;
+        for (bucket, rules) in self.meta.lifecycle_buckets().await? {
+            for rule in rules.iter().filter(|r| r.enabled) {
+                if let Some(days) = rule.expiration_days {
+                    for key in self
+                        .meta
+                        .expired_objects(&bucket, &rule.prefix, days, now)
+                        .await?
+                    {
+                        let blobs = self.meta.delete_object(&bucket, &key).await?;
+                        self.release(blobs).await;
+                        removed += 1;
+                    }
+                }
+                if let Some(days) = rule.noncurrent_days {
+                    let blobs = self
+                        .meta
+                        .expire_versions(&bucket, &rule.prefix, days, now)
+                        .await?;
+                    removed += usize::from(!blobs.is_empty());
+                    self.release(blobs).await;
+                }
+                if let Some(days) = rule.abort_upload_days {
+                    for id in self
+                        .meta
+                        .stale_uploads(&bucket, &rule.prefix, days, now)
+                        .await?
+                    {
+                        match self.meta.abort(&id).await {
+                            Ok(blobs) => {
+                                self.release(blobs).await;
+                                removed += 1;
+                            }
+                            Err(MetaError::NoSuchUpload) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Removes blobs nothing refers to; returns how many.

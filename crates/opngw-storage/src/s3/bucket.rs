@@ -30,11 +30,28 @@ pub(super) async fn dispatch(ctx: &Ctx, bucket: &str, body: Body) -> Result<Resp
             )))
         }
         Method::GET if ctx.has("versioning") => {
-            ctx.bucket(bucket, false)?;
-            Ok(xml(format!("<VersioningConfiguration xmlns=\"{NS}\"/>")))
+            let bucket = ctx.bucket(bucket, false)?;
+            let status = ctx.storage.meta.versioning(&bucket.name).await?.status();
+            Ok(xml(match status {
+                Some(status) => format!(
+                    "<VersioningConfiguration xmlns=\"{NS}\"><Status>{status}</Status></VersioningConfiguration>"
+                ),
+                None => format!("<VersioningConfiguration xmlns=\"{NS}\"/>"),
+            }))
         }
-        Method::GET if ctx.has("uploads") || ctx.has("versions") => Err(S3Error::NotImplemented(
-            "listing uploads and versions is not supported".to_owned(),
+        Method::PUT if ctx.has("versioning") => {
+            super::config::put_versioning(ctx, bucket, body).await
+        }
+        Method::GET if ctx.has("lifecycle") => super::config::get_lifecycle(ctx, bucket).await,
+        Method::PUT if ctx.has("lifecycle") => {
+            super::config::put_lifecycle(ctx, bucket, body).await
+        }
+        Method::DELETE if ctx.has("lifecycle") => {
+            super::config::delete_lifecycle(ctx, bucket).await
+        }
+        Method::GET if ctx.has("versions") => super::config::list_versions(ctx, bucket).await,
+        Method::GET if ctx.has("uploads") => Err(S3Error::NotImplemented(
+            "listing uploads is not supported".to_owned(),
         )),
         Method::GET => list_objects(ctx, bucket).await,
         Method::HEAD => {

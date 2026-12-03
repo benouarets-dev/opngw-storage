@@ -3,6 +3,7 @@
 
 mod body;
 mod bucket;
+mod config;
 mod error;
 mod multipart;
 mod object;
@@ -29,7 +30,7 @@ const MAX_KEY: usize = 1024;
 /// Largest single upload, part or copy (5 GiB, as S3).
 const MAX_OBJECT: u64 = 5 * 1024 * 1024 * 1024;
 /// Query parameters of operations that are not supported.
-const UNSUPPORTED: [&str; 16] = [
+const UNSUPPORTED: [&str; 15] = [
     "acl",
     "analytics",
     "attributes",
@@ -37,7 +38,6 @@ const UNSUPPORTED: [&str; 16] = [
     "encryption",
     "inventory",
     "legal-hold",
-    "lifecycle",
     "logging",
     "notification",
     "policy",

@@ -10,6 +10,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row as _, SqlitePool};
 use uuid::Uuid;
 
+mod versions;
+
+pub use versions::{Lifecycle, LifecycleRule, Version, VersionLookup, Versioning};
+
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Metadata errors.
@@ -278,14 +282,17 @@ impl Meta {
     ) -> MetaResult<Vec<Uuid>> {
         let mut tx = self.write().await?;
         let old = Self::current(&mut tx, bucket, &new.key, condition).await?;
+        let mode = Self::versioning_in(&mut tx, bucket).await?;
+        let kept = Self::keeps_current(&mut tx, bucket, &new.key, mode).await?;
         let replacing = Replacing::Object {
             bucket,
-            key: &new.key,
+            key: if kept { "" } else { &new.key },
         };
         Self::check_quota(&mut tx, condition.quota.as_ref(), new.size, &replacing).await?;
-        Self::insert_object(&mut tx, bucket, new).await?;
+        let released = Self::retire(&mut tx, bucket, &new.key, mode, old).await?;
+        Self::insert_object(&mut tx, bucket, new, &mode.new_version()).await?;
         tx.commit().await?;
-        Ok(old)
+        Ok(released)
     }
 
     /// Refuses a write of `adding` bytes that takes the tenant over its quota. Runs inside the
@@ -314,6 +321,8 @@ impl Meta {
                (SELECT COALESCE(SUM(size), 0) FROM objects
                  WHERE bucket IN (SELECT value FROM json_each(?1))
                    AND NOT (bucket = ?2 AND name = ?3))
+             + (SELECT COALESCE(SUM(size), 0) FROM versions
+                 WHERE bucket IN (SELECT value FROM json_each(?1)))
              + (SELECT COALESCE(SUM(p.size), 0) FROM parts p JOIN uploads u ON u.id = p.upload
                  WHERE u.bucket IN (SELECT value FROM json_each(?1))
                    AND NOT (p.upload = ?4 AND p.number = ?5))",
@@ -368,12 +377,14 @@ impl Meta {
         tx: &mut sqlx::SqliteConnection,
         bucket: &str,
         new: &Object,
+        version: &str,
     ) -> MetaResult<()> {
         sqlx::query(
-            "INSERT INTO objects (bucket, name, size, etag, headers, blobs, modified)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO objects (bucket, name, size, etag, headers, blobs, modified, version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (bucket, name) DO UPDATE SET size = excluded.size, etag = excluded.etag,
-               headers = excluded.headers, blobs = excluded.blobs, modified = excluded.modified",
+               headers = excluded.headers, blobs = excluded.blobs, modified = excluded.modified,
+               version = excluded.version",
         )
         .bind(bucket)
         .bind(&new.key)
@@ -382,27 +393,42 @@ impl Meta {
         .bind(encode_headers(&new.headers))
         .bind(encode_blobs(&new.blobs))
         .bind(new.modified)
+        .bind(version)
         .execute(&mut *tx)
         .await?;
         Ok(())
     }
 
-    /// Deletes an object; returns its blobs (empty if there was none).
+    /// Deletes an object; returns its blobs (empty if there was none). In a bucket with
+    /// versioning the object becomes a noncurrent version behind a new delete marker.
     ///
     /// # Errors
     ///
     /// Returns database errors.
     pub async fn delete_object(&self, bucket: &str, key: &str) -> MetaResult<Vec<Uuid>> {
-        let blobs: Option<String> =
-            sqlx::query_scalar("DELETE FROM objects WHERE bucket = ? AND name = ? RETURNING blobs")
+        let mut tx = self.write().await?;
+        let mode = Self::versioning_in(&mut tx, bucket).await?;
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT blobs FROM objects WHERE bucket = ? AND name = ?")
                 .bind(bucket)
                 .bind(key)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
-        blobs.map_or_else(
+        let old = current.map_or_else(
             || Ok(Vec::new()),
-            |b| Ok(decode_blobs(&b)?.into_iter().map(|(id, _)| id).collect()),
-        )
+            |b| Ok::<_, MetaError>(decode_blobs(&b)?.into_iter().map(|(id, _)| id).collect()),
+        )?;
+        let released = Self::retire(&mut tx, bucket, key, mode, old).await?;
+        sqlx::query("DELETE FROM objects WHERE bucket = ? AND name = ?")
+            .bind(bucket)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        if mode != Versioning::Off {
+            Self::add_delete_marker(&mut tx, bucket, key, &mode.new_version()).await?;
+        }
+        tx.commit().await?;
+        Ok(released)
     }
 
     /// Up to `limit` objects with keys after `after` and at least `prefix`, in key order.
@@ -568,14 +594,17 @@ impl Meta {
         if deleted.rows_affected() == 0 {
             return Err(MetaError::NoSuchUpload);
         }
-        let mut unused = Self::current(&mut tx, bucket, &new.key, condition).await?;
+        let old = Self::current(&mut tx, bucket, &new.key, condition).await?;
+        let mode = Self::versioning_in(&mut tx, bucket).await?;
+        let kept = Self::keeps_current(&mut tx, bucket, &new.key, mode).await?;
         // The upload's parts are gone with it; they become the object.
         let replacing = Replacing::Object {
             bucket,
-            key: &new.key,
+            key: if kept { "" } else { &new.key },
         };
         Self::check_quota(&mut tx, condition.quota.as_ref(), new.size, &replacing).await?;
-        Self::insert_object(&mut tx, bucket, new).await?;
+        let mut unused = Self::retire(&mut tx, bucket, &new.key, mode, old).await?;
+        Self::insert_object(&mut tx, bucket, new, &mode.new_version()).await?;
         tx.commit().await?;
         let used: HashSet<Uuid> = new.blobs.iter().map(|(id, _)| *id).collect();
         unused.extend(
@@ -637,6 +666,12 @@ impl Meta {
             .fetch_all(&self.pool)
             .await?;
         for blobs in objects {
+            ids.extend(decode_blobs(&blobs)?.into_iter().map(|(id, _)| id));
+        }
+        let versions: Vec<String> = sqlx::query_scalar("SELECT blobs FROM versions")
+            .fetch_all(&self.pool)
+            .await?;
+        for blobs in versions {
             ids.extend(decode_blobs(&blobs)?.into_iter().map(|(id, _)| id));
         }
         let parts: Vec<String> = sqlx::query_scalar("SELECT blob FROM parts")

@@ -926,3 +926,207 @@ async fn quotas_limit_what_a_tenant_stores() {
     assert_eq!(put("/photos/c", 5000).await.status, StatusCode::OK);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A `PutBucketVersioning` document.
+fn versioning(status: &str) -> Vec<u8> {
+    format!(
+        "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{status}</Status></VersioningConfiguration>"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn versions_are_kept_listed_read_and_removed() {
+    let (client, storage, dir) = setup().await;
+    let reply = client
+        .send(
+            Method::PUT,
+            "/photos?versioning",
+            &[],
+            versioning("Enabled"),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let reply = client
+        .send(Method::GET, "/photos?versioning", &[], vec![])
+        .await;
+    assert!(
+        reply.text().contains("<Status>Enabled</Status>"),
+        "{}",
+        reply.text()
+    );
+    let first = client
+        .send(Method::PUT, "/photos/a.txt", &[], b"one".to_vec())
+        .await;
+    let v1 = first.header("x-amz-version-id").to_owned();
+    assert!(!v1.is_empty() && v1 != "null");
+    let second = client
+        .send(Method::PUT, "/photos/a.txt", &[], b"two!".to_vec())
+        .await;
+    let v2 = second.header("x-amz-version-id").to_owned();
+    assert_ne!(v1, v2);
+    let current = client.send(Method::GET, "/photos/a.txt", &[], vec![]).await;
+    assert_eq!(current.body, b"two!");
+    assert_eq!(current.header("x-amz-version-id"), v2);
+    // Garbage collection keeps noncurrent versions.
+    storage.collect_garbage().await.unwrap();
+    let old = client
+        .send(
+            Method::GET,
+            &format!("/photos/a.txt?versionId={v1}"),
+            &[],
+            vec![],
+        )
+        .await;
+    assert_eq!(old.status, StatusCode::OK, "{}", old.text());
+    assert_eq!(old.body, b"one");
+
+    // Deleting adds a delete marker; the versions stay.
+    let deleted = client
+        .send(Method::DELETE, "/photos/a.txt", &[], vec![])
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(deleted.header("x-amz-delete-marker"), "true");
+    let gone = client.send(Method::GET, "/photos/a.txt", &[], vec![]).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    let listing = client
+        .send(Method::GET, "/photos?versions&prefix=a", &[], vec![])
+        .await;
+    let text = listing.text();
+    assert_eq!(listing.status, StatusCode::OK, "{text}");
+    assert_eq!(text.matches("<Version>").count(), 2, "{text}");
+    assert_eq!(text.matches("<DeleteMarker>").count(), 1, "{text}");
+    let marker = text
+        .split("<DeleteMarker>")
+        .nth(1)
+        .and_then(|t| t.split("<VersionId>").nth(1))
+        .and_then(|t| t.split("</VersionId>").next())
+        .unwrap()
+        .to_owned();
+    assert!(text.contains("<IsLatest>true</IsLatest>"));
+    // Removing the delete marker brings the newest version back.
+    let reply = client
+        .send(
+            Method::DELETE,
+            &format!("/photos/a.txt?versionId={marker}"),
+            &[],
+            vec![],
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let back = client.send(Method::GET, "/photos/a.txt", &[], vec![]).await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.text());
+    assert_eq!(back.body, b"two!");
+    // Removing the current version for good makes the older one current.
+    client
+        .send(
+            Method::DELETE,
+            &format!("/photos/a.txt?versionId={v2}"),
+            &[],
+            vec![],
+        )
+        .await;
+    let older = client.send(Method::GET, "/photos/a.txt", &[], vec![]).await;
+    assert_eq!(older.body, b"one");
+    let missing = client
+        .send(Method::GET, "/photos/a.txt?versionId=nope", &[], vec![])
+        .await;
+    assert_eq!(code(&missing), "NoSuchVersion");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn suspended_versioning_replaces_the_null_version() {
+    let (client, _, dir) = setup().await;
+    // A read-only key cannot change it.
+    let reader = client.as_key("AKREADER", "reader-secret");
+    let reply = reader
+        .send(
+            Method::PUT,
+            "/photos?versioning",
+            &[],
+            versioning("Suspended"),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+
+    client
+        .send(
+            Method::PUT,
+            "/photos?versioning",
+            &[],
+            versioning("Enabled"),
+        )
+        .await;
+    client
+        .send(Method::PUT, "/photos/a.txt", &[], b"one".to_vec())
+        .await;
+    // Suspended: writes replace the `null` version, the enabled-era version stays.
+    client
+        .send(
+            Method::PUT,
+            "/photos?versioning",
+            &[],
+            versioning("Suspended"),
+        )
+        .await;
+    client
+        .send(Method::PUT, "/photos/a.txt", &[], b"three".to_vec())
+        .await;
+    let put = client
+        .send(Method::PUT, "/photos/a.txt", &[], b"four".to_vec())
+        .await;
+    assert_eq!(put.header("x-amz-version-id"), "null");
+    let listing = client
+        .send(Method::GET, "/photos?versions", &[], vec![])
+        .await
+        .text();
+    assert_eq!(listing.matches("<Version>").count(), 2, "{listing}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn lifecycle_rules_are_stored_and_refused_when_unsupported() {
+    let (client, storage, dir) = setup().await;
+    let none = client
+        .send(Method::GET, "/photos?lifecycle", &[], vec![])
+        .await;
+    assert_eq!(code(&none), "NoSuchLifecycleConfiguration");
+    let rules = b"<LifecycleConfiguration><Rule><ID>tmp</ID><Filter><Prefix>tmp/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>7</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>30</NoncurrentDays></NoncurrentVersionExpiration><AbortIncompleteMultipartUpload><DaysAfterInitiation>2</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>".to_vec();
+    let reply = client
+        .send(Method::PUT, "/photos?lifecycle", &[], rules)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let stored = client
+        .send(Method::GET, "/photos?lifecycle", &[], vec![])
+        .await
+        .text();
+    for part in [
+        "<Prefix>tmp/</Prefix>",
+        "<Days>7</Days>",
+        "<NoncurrentDays>30</NoncurrentDays>",
+        "<DaysAfterInitiation>2</DaysAfterInitiation>",
+    ] {
+        assert!(stored.contains(part), "{stored}");
+    }
+    let transition = b"<LifecycleConfiguration><Rule><Status>Enabled</Status><Transition><Days>1</Days><StorageClass>GLACIER</StorageClass></Transition></Rule></LifecycleConfiguration>".to_vec();
+    let reply = client
+        .send(Method::PUT, "/photos?lifecycle", &[], transition)
+        .await;
+    assert_eq!(code(&reply), "NotImplemented");
+    // Nothing is old enough yet.
+    client
+        .send(Method::PUT, "/photos/tmp/x", &[], b"x".to_vec())
+        .await;
+    assert_eq!(storage.apply_lifecycle().await.unwrap(), 0);
+    let reply = client
+        .send(Method::DELETE, "/photos?lifecycle", &[], vec![])
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let none = client
+        .send(Method::GET, "/photos?lifecycle", &[], vec![])
+        .await;
+    assert_eq!(code(&none), "NoSuchLifecycleConfiguration");
+    let _ = std::fs::remove_dir_all(dir);
+}

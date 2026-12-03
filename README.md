@@ -1,6 +1,6 @@
 # opngw-storage
 
-Object storage engine of opngw: S3-compatible API (SigV4, aws-chunked, multipart, conditional requests), AES-256-GCM encrypted blobs, SQLite metadata, quotas.
+Object storage engine of opngw: S3-compatible API (SigV4, aws-chunked, multipart, conditional requests, versioning, lifecycle rules), AES-256-GCM encrypted blobs, SQLite metadata, quotas.
 
 Part of [opngw](https://github.com/benouarets-dev/opngw), the open API gateway and hosting
 platform. Design decisions are recorded as ADRs in the main repository (`docs/adr/`).

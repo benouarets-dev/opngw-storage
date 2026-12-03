@@ -9,7 +9,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::{Ctx, MAX_OBJECT, S3Error, body, http_date, iso, multipart, parse_http_date, xml};
 use crate::blob::DataKey;
-use crate::meta::{Condition, Headers, Object};
+use crate::meta::{Condition, Headers, Object, VersionLookup, Versioning};
 use crate::store::{Storage, now_millis};
 use crate::xml::escape;
 
@@ -150,6 +150,9 @@ async fn put(ctx: &Ctx, bucket: &str, key: &str, body: Body) -> Result<Response,
     drop(received.hold);
     ctx.storage.release(replaced).await;
     let mut response = Response::builder().header(http::header::ETAG, format!("\"{etag}\""));
+    if let Some(version) = version_header(ctx, &bucket.name, key).await? {
+        response = response.header("x-amz-version-id", version);
+    }
     if let Some((algorithm, value)) = received.checksum {
         response = response.header(algorithm.header(), value);
     }
@@ -233,17 +236,26 @@ async fn get(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
             "partNumber is not supported".to_owned(),
         ));
     }
-    if ctx.query("versionId").is_some_and(|v| v != "null") {
-        return Err(S3Error::NotImplemented(
-            "versioning is not enabled".to_owned(),
-        ));
-    }
-    let object = ctx
-        .storage
-        .meta
-        .object(&bucket.name, key)
-        .await?
-        .ok_or(S3Error::NoSuchKey)?;
+    let (object, version) = if let Some(version) = ctx.query("versionId") {
+        match ctx
+            .storage
+            .meta
+            .object_version(&bucket.name, key, version)
+            .await?
+        {
+            VersionLookup::Object(object) => (object, Some(version.to_owned())),
+            VersionLookup::DeleteMarker => return Err(S3Error::MethodNotAllowed),
+            VersionLookup::Missing => return Err(S3Error::NoSuchVersion),
+        }
+    } else {
+        let object = ctx
+            .storage
+            .meta
+            .object(&bucket.name, key)
+            .await?
+            .ok_or(S3Error::NoSuchKey)?;
+        (object, version_header(ctx, &bucket.name, key).await?)
+    };
     let last_modified = http_date(object.modified);
     preconditions(
         ctx,
@@ -269,6 +281,9 @@ async fn get(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
         .header(http::header::ETAG, format!("\"{}\"", object.etag))
         .header(http::header::LAST_MODIFIED, last_modified)
         .header(http::header::ACCEPT_RANGES, "bytes");
+    if let Some(version) = &version {
+        response = response.header("x-amz-version-id", version.as_str());
+    }
     if range.is_some() {
         response = response.header(
             http::header::CONTENT_RANGE,
@@ -331,9 +346,38 @@ pub(super) fn read(
 
 async fn delete(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
     let bucket = ctx.bucket(bucket, true)?;
+    if let Some(version) = ctx.query("versionId") {
+        // Removes that version for good (a missing one counts as removed, as for objects).
+        if let Some(blobs) = ctx
+            .storage
+            .meta
+            .delete_version(&bucket.name, key, version)
+            .await?
+        {
+            ctx.storage.release(blobs).await;
+        }
+        return Ok(Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("x-amz-version-id", version)
+            .body(Body::empty())
+            .unwrap_or_default());
+    }
     let blobs = ctx.storage.meta.delete_object(&bucket.name, key).await?;
     ctx.storage.release(blobs).await;
-    Ok(super::empty(StatusCode::NO_CONTENT))
+    let mut response = Response::builder().status(StatusCode::NO_CONTENT);
+    if ctx.storage.meta.versioning(&bucket.name).await? != Versioning::Off {
+        response = response.header("x-amz-delete-marker", "true");
+    }
+    Ok(response.body(Body::empty()).unwrap_or_default())
+}
+
+/// The current version id for the `x-amz-version-id` header: only once the bucket has had
+/// versioning enabled.
+async fn version_header(ctx: &Ctx, bucket: &str, key: &str) -> Result<Option<String>, S3Error> {
+    if ctx.storage.meta.versioning(bucket).await? == Versioning::Off {
+        return Ok(None);
+    }
+    Ok(ctx.storage.meta.current_version(bucket, key).await?)
 }
 
 /// `/bucket/key` (or without the leading slash) of `x-amz-copy-source`.
