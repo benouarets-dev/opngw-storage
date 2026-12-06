@@ -405,10 +405,28 @@ fn copy_source(header: &str) -> Result<(String, String), S3Error> {
     Ok((bucket.to_owned(), key.to_owned()))
 }
 
+/// Whether the source of a copy is current here: the request came for the target bucket, and a
+/// copy must not take an older version of the source (ADR-0139 of opngw).
+async fn source_is_current(ctx: &Ctx, bucket: &str, key: &str) -> Result<(), S3Error> {
+    let current = match ctx.storage.route(bucket, true, true, true) {
+        crate::replication::Route::Local => true,
+        crate::replication::Route::QuorumRead => ctx.storage.quorum_read(bucket, key).await,
+        _ => false,
+    };
+    if current {
+        Ok(())
+    } else {
+        Err(S3Error::ServiceUnavailable(
+            "The source bucket is not kept on the storage node of the target bucket.".to_owned(),
+        ))
+    }
+}
+
 async fn copy(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
     let (source_bucket, source_key) = copy_source(ctx.header("x-amz-copy-source").unwrap_or(""))?;
     let source_bucket = ctx.bucket(&source_bucket, false)?;
     let target = ctx.bucket(bucket, true)?;
+    source_is_current(ctx, &source_bucket.name, &source_key).await?;
     let source = ctx
         .storage
         .meta

@@ -85,6 +85,9 @@ pub enum S3Error {
     NotImplemented(String),
     #[error("We encountered an internal error. Please try again.")]
     Internal,
+    /// The bucket's replicas cannot serve the request right now (ADR-0139 of opngw).
+    #[error("{0}")]
+    ServiceUnavailable(String),
 }
 
 impl S3Error {
@@ -122,6 +125,7 @@ impl S3Error {
             Self::MethodNotAllowed => "MethodNotAllowed",
             Self::NotImplemented(_) => "NotImplemented",
             Self::Internal => "InternalError",
+            Self::ServiceUnavailable(_) => "ServiceUnavailable",
         }
     }
 
@@ -145,6 +149,7 @@ impl S3Error {
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_REQUEST,
         }
     }

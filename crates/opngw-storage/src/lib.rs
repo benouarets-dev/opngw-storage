@@ -2,12 +2,15 @@
 //! objects encrypted at rest in blob files with a key per bucket, and metadata in SQLite.
 //!
 //! The control plane owns buckets and access keys; a storage node receives them with
-//! [`Storage::sync`] and serves the S3 API from [`s3::router`].
+//! [`Storage::sync`] and serves the S3 API from [`s3::router`]. With [`Storage::set_cluster`] the
+//! storage nodes of a region replicate each bucket to its replica set (opngw ADR-0139); they talk
+//! to each other through [`replication::router`] and [`Storage::run_replication`].
 
 pub mod blob;
 pub mod checksum;
 pub mod chunked;
 pub mod meta;
+pub mod replication;
 pub mod s3;
 pub mod sigv4;
 mod store;

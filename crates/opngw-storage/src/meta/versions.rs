@@ -202,14 +202,18 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn set_versioning(&self, bucket: &str, enabled: bool) -> MetaResult<()> {
+        let mut tx = self.write().await?;
         sqlx::query(
             "INSERT INTO bucket_settings (bucket, versioning) VALUES (?, ?) \
              ON CONFLICT (bucket) DO UPDATE SET versioning = excluded.versioning",
         )
         .bind(bucket)
         .bind(if enabled { "Enabled" } else { "Suspended" })
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        Self::touch_settings(&mut tx, bucket).await?;
+        tx.commit().await?;
+        crate::replication::note_settings(bucket);
         Ok(())
     }
 
@@ -237,14 +241,18 @@ impl Meta {
     /// Returns database errors.
     pub async fn set_lifecycle(&self, bucket: &str, rules: &Lifecycle) -> MetaResult<()> {
         let text = serde_json::to_string(rules).map_err(|_| MetaError::Corrupt("lifecycle"))?;
+        let mut tx = self.write().await?;
         sqlx::query(
             "INSERT INTO bucket_settings (bucket, lifecycle) VALUES (?, ?) \
              ON CONFLICT (bucket) DO UPDATE SET lifecycle = excluded.lifecycle",
         )
         .bind(bucket)
         .bind(text)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        Self::touch_settings(&mut tx, bucket).await?;
+        tx.commit().await?;
+        crate::replication::note_settings(bucket);
         Ok(())
     }
 
@@ -379,7 +387,13 @@ impl Meta {
                     .await?;
             }
         }
+        if blobs.is_some() {
+            Self::touch(&mut tx, bucket, key).await?;
+        }
         tx.commit().await?;
+        if blobs.is_some() {
+            crate::replication::note_key(bucket, key);
+        }
         blobs
             .map(|b| Ok(decode_blobs(&b)?.into_iter().map(|(id, _)| id).collect()))
             .transpose()
@@ -522,6 +536,7 @@ impl Meta {
         .fetch_all(&mut *tx)
         .await?;
         let mut blobs = Vec::new();
+        let mut touched = std::collections::BTreeSet::new();
         for (name, version) in stale {
             let removed: Option<String> = sqlx::query_scalar(
                 "DELETE FROM versions WHERE bucket = ? AND name = ? AND version = ? \
@@ -533,8 +548,15 @@ impl Meta {
             .fetch_optional(&mut *tx)
             .await?;
             blobs.extend(removed);
+            touched.insert(name);
+        }
+        for name in &touched {
+            Self::touch(&mut tx, bucket, name).await?;
         }
         tx.commit().await?;
+        for name in &touched {
+            crate::replication::note_key(bucket, name);
+        }
         let mut ids = Vec::new();
         for b in blobs {
             ids.extend(decode_blobs(&b)?.into_iter().map(|(id, _)| id));

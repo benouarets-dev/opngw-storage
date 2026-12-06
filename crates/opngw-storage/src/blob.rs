@@ -124,6 +124,68 @@ impl Blobs {
         Ok(ids)
     }
 
+    /// Whether a blob is on disk.
+    pub async fn exists(&self, id: Uuid) -> bool {
+        fs::try_exists(self.path(id)).await.unwrap_or(false)
+    }
+
+    /// Opens a blob's file as stored (encrypted), for copying it to another replica.
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O errors (`NotFound` for a missing blob).
+    pub async fn open_raw(&self, id: Uuid) -> std::io::Result<File> {
+        File::open(self.path(id)).await
+    }
+
+    /// Stores a blob copied from another replica as it is (encrypted), after checking that every
+    /// chunk opens with `key` and that it holds `size` plaintext bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O errors, and `InvalidData` when the copy is not that blob.
+    pub async fn import(
+        &self,
+        key: &DataKey,
+        id: Uuid,
+        size: u64,
+        mut pieces: mpsc::Receiver<std::io::Result<Bytes>>,
+    ) -> std::io::Result<()> {
+        let expected = MAGIC.len() as u64 + size + chunk_count(size) * TAG as u64;
+        let tmp = self
+            .root
+            .join("tmp")
+            .join(format!("{}.import", Uuid::new_v4().simple()));
+        let result = async {
+            let mut file = File::create(&tmp).await?;
+            let mut written = 0u64;
+            while let Some(piece) = pieces.recv().await {
+                let piece = piece?;
+                written += piece.len() as u64;
+                if written > expected {
+                    return Err(invalid("blob copy too long"));
+                }
+                file.write_all(&piece).await?;
+            }
+            if written != expected {
+                return Err(invalid("blob copy incomplete"));
+            }
+            file.sync_all().await?;
+            drop(file);
+            verify(&tmp, key, id, size).await?;
+            let target = self.path(id);
+            if let Some(dir) = target.parent() {
+                fs::create_dir_all(dir).await?;
+            }
+            fs::rename(&tmp, &target).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp).await;
+        }
+        result
+    }
+
     /// Reads plaintext bytes `start..end` of a blob of `size` bytes into `tx`; returns `false`
     /// when the receiver is gone.
     ///
@@ -258,6 +320,32 @@ impl Writer {
         drop(self.file);
         let _ = fs::remove_file(&self.tmp).await;
     }
+}
+
+fn invalid(what: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, what)
+}
+
+/// Checks every chunk of the blob file at `path`.
+async fn verify(path: &Path, key: &DataKey, id: Uuid, size: u64) -> std::io::Result<()> {
+    let key = blob_key(key, id);
+    let chunks = chunk_count(size);
+    let mut file = File::open(path).await?;
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).await?;
+    if &magic != MAGIC {
+        return Err(invalid("not a blob"));
+    }
+    let chunk = CHUNK as u64;
+    let mut buffer = vec![0u8; CHUNK + TAG];
+    for index in 0..chunks {
+        let plain = usize::try_from((size - index * chunk).min(chunk)).unwrap_or(CHUNK);
+        let sealed = &mut buffer[..plain + TAG];
+        file.read_exact(sealed).await?;
+        key.open_in_place(nonce(index), aad(index + 1 == chunks), sealed)
+            .map_err(|_| invalid("blob chunk"))?;
+    }
+    Ok(())
 }
 
 /// Chunks of a blob of `size` bytes (an empty blob has one empty chunk).

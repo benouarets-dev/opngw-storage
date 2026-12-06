@@ -98,6 +98,8 @@ pub struct Storage {
     state: RwLock<State>,
     /// Blobs written but not yet recorded in the metadata (garbage collection skips them).
     pending: Mutex<HashSet<Uuid>>,
+    /// Replication within the region (ADR-0139 of opngw).
+    pub(crate) replication: crate::replication::State,
 }
 
 /// Keeps a freshly written blob from garbage collection until it is recorded.
@@ -136,6 +138,7 @@ impl Storage {
             blobs: Blobs::open(dir).await?,
             state: RwLock::new(State::default()),
             pending: Mutex::new(HashSet::new()),
+            replication: crate::replication::State::default(),
         });
         let removed = storage.collect_garbage().await?;
         if removed > 0 {
@@ -177,7 +180,7 @@ impl Storage {
     ///
     /// Returns metadata or I/O errors.
     pub async fn expire_uploads(
-        &self,
+        self: &Arc<Self>,
         max_age: std::time::Duration,
     ) -> Result<usize, StorageError> {
         let age = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
@@ -210,10 +213,28 @@ impl Storage {
     /// # Errors
     ///
     /// Returns metadata errors.
-    pub async fn apply_lifecycle(&self) -> Result<usize, StorageError> {
+    pub async fn apply_lifecycle(self: &Arc<Self>) -> Result<usize, StorageError> {
+        // Only where this node may write (the primary, or without replication); the changes
+        // replicate like any other write, without waiting for a quorum.
+        let (result, changes) = crate::replication::collect(self.lifecycle_pass()).await;
+        if !changes.is_empty()
+            && let Err(error) = self.replicate(changes).await
+        {
+            tracing::info!(
+                error,
+                "lifecycle changes not yet on every replica (repair follows)"
+            );
+        }
+        result
+    }
+
+    async fn lifecycle_pass(&self) -> Result<usize, StorageError> {
         let now = now_millis();
         let mut removed = 0;
         for (bucket, rules) in self.meta.lifecycle_buckets().await? {
+            if self.route(&bucket, false, false, true) != crate::replication::Route::Local {
+                continue;
+            }
             for rule in rules.iter().filter(|r| r.enabled) {
                 if let Some(days) = rule.expiration_days {
                     for key in self

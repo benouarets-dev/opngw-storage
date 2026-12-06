@@ -20,6 +20,7 @@ use time::macros::format_description;
 
 pub use error::S3Error;
 
+use crate::replication::Route;
 use crate::sigv4::{self, Verified};
 use crate::store::{AccessKey, Bucket, Storage};
 
@@ -56,14 +57,129 @@ pub fn router(storage: Arc<Storage>) -> Router {
 async fn handle(State(storage): State<Arc<Storage>>, request: Request) -> Response {
     let id = uuid::Uuid::now_v7().simple().to_string();
     let head = request.method() == Method::HEAD;
-    let mut response = match serve(storage, request).await {
+    let mut response = match Box::pin(replicated(storage, request)).await {
         Ok(response) => response,
         Err(error) => error.response(head, &id),
     };
-    if let Ok(value) = HeaderValue::from_str(&id) {
+    if let Ok(value) = HeaderValue::from_str(&id)
+        && !response.headers().contains_key("x-amz-request-id")
+    {
         response.headers_mut().insert("x-amz-request-id", value);
     }
     response
+}
+
+/// Serves a request where its bucket's placement says (ADR-0139 of opngw): here, by the primary,
+/// or by quorum read; writes served here replicate before they are answered.
+async fn replicated(storage: Arc<Storage>, request: Request) -> Result<Response, S3Error> {
+    let target = Target::of(&request);
+    let route = match &target.bucket {
+        Some(bucket) => storage.route(bucket, target.read, target.object, target.forwarded),
+        None => Route::Local,
+    };
+    let unavailable = || {
+        S3Error::ServiceUnavailable("the bucket's replicas are not reachable right now".to_owned())
+    };
+    match route {
+        Route::Local => {}
+        Route::Unavailable => return Err(unavailable()),
+        Route::QuorumRead => {
+            if !storage
+                .quorum_read(target.bucket.as_deref().unwrap_or(""), &target.key)
+                .await
+            {
+                return Err(unavailable());
+            }
+        }
+        Route::Forward { url, quorum } => {
+            let node = storage.node_id();
+            if !quorum {
+                return storage
+                    .replication
+                    .client
+                    .forward(&url, node, request)
+                    .await
+                    .map_err(|error| {
+                        tracing::info!(error, "forwarding to the primary failed");
+                        unavailable()
+                    });
+            }
+            // A read: without a body it can be sent again for a quorum read here.
+            let (parts, body) = request.into_parts();
+            let mut copy = http::Request::builder()
+                .method(parts.method.clone())
+                .uri(parts.uri.clone())
+                .version(parts.version);
+            for (name, value) in &parts.headers {
+                copy = copy.header(name, value);
+            }
+            let copy = copy.body(body).map_err(|_| S3Error::Internal)?;
+            match storage.replication.client.forward(&url, node, copy).await {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    tracing::info!(error, "forwarding a read to the primary failed");
+                    if !storage
+                        .quorum_read(target.bucket.as_deref().unwrap_or(""), &target.key)
+                        .await
+                    {
+                        return Err(unavailable());
+                    }
+                }
+            }
+            return Box::pin(serve_local(
+                storage,
+                Request::from_parts(parts, Body::empty()),
+            ))
+            .await;
+        }
+    }
+    Box::pin(serve_local(storage, request)).await
+}
+
+/// Serves a request here and replicates what it changed.
+async fn serve_local(storage: Arc<Storage>, request: Request) -> Result<Response, S3Error> {
+    let (result, changes) =
+        crate::replication::collect(Box::pin(serve(Arc::clone(&storage), request))).await;
+    if !changes.is_empty()
+        && let Err(error) = storage.replicate(changes).await
+    {
+        tracing::warn!(error, "a write did not reach a quorum of replicas");
+        return Err(S3Error::ServiceUnavailable(
+            "The write did not reach enough replicas; it may still take effect.".to_owned(),
+        ));
+    }
+    result
+}
+
+/// What a request touches, for routing it.
+struct Target {
+    bucket: Option<String>,
+    key: String,
+    /// A read a follower in sync may serve.
+    read: bool,
+    /// A read of one object.
+    object: bool,
+    forwarded: bool,
+}
+
+impl Target {
+    fn of(request: &Request) -> Self {
+        let (bucket, key) = split_path(request.uri().path()).unwrap_or((None, None));
+        let query = query_pairs(request.uri().query().unwrap_or(""));
+        let has = |name: &str| query.iter().any(|(k, _)| k == name);
+        let read = matches!(*request.method(), Method::GET | Method::HEAD)
+            && !has("uploads")
+            && !has("uploadId");
+        Self {
+            object: read && key.is_some(),
+            bucket,
+            key: key.unwrap_or_default(),
+            read,
+            forwarded: request
+                .headers()
+                .contains_key(crate::replication::FORWARDED),
+        }
+    }
 }
 
 /// One authenticated request.

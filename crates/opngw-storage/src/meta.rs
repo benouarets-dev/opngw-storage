@@ -10,8 +10,12 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row as _, SqlitePool};
 use uuid::Uuid;
 
+mod replica;
 mod versions;
 
+pub use replica::{
+    ApplyRule, Digest, KeyState, ReplicaCounters, RevEntry, Row, SettingsState, TOMBSTONE_MS,
+};
 pub use versions::{Lifecycle, LifecycleRule, Version, VersionLookup, Versioning};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -291,7 +295,9 @@ impl Meta {
         Self::check_quota(&mut tx, condition.quota.as_ref(), new.size, &replacing).await?;
         let released = Self::retire(&mut tx, bucket, &new.key, mode, old).await?;
         Self::insert_object(&mut tx, bucket, new, &mode.new_version()).await?;
+        Self::touch(&mut tx, bucket, &new.key).await?;
         tx.commit().await?;
+        crate::replication::note_key(bucket, &new.key);
         Ok(released)
     }
 
@@ -427,7 +433,9 @@ impl Meta {
         if mode != Versioning::Off {
             Self::add_delete_marker(&mut tx, bucket, key, &mode.new_version()).await?;
         }
+        Self::touch(&mut tx, bucket, key).await?;
         tx.commit().await?;
+        crate::replication::note_key(bucket, key);
         Ok(released)
     }
 
@@ -605,7 +613,9 @@ impl Meta {
         Self::check_quota(&mut tx, condition.quota.as_ref(), new.size, &replacing).await?;
         let mut unused = Self::retire(&mut tx, bucket, &new.key, mode, old).await?;
         Self::insert_object(&mut tx, bucket, new, &mode.new_version()).await?;
+        Self::touch(&mut tx, bucket, &new.key).await?;
         tx.commit().await?;
+        crate::replication::note_key(bucket, &new.key);
         let used: HashSet<Uuid> = new.blobs.iter().map(|(id, _)| *id).collect();
         unused.extend(
             parts
