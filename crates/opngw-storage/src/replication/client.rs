@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::Cluster;
+use crate::chunk::ChunkId;
 
 /// Largest JSON body of the replication API.
 pub(super) const MAX_JSON: usize = 64 * 1024 * 1024;
@@ -215,6 +216,45 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Copies a chunk file (as stored, encrypted) of a bucket from another node; `None` when
+    /// that node does not have it.
+    pub(super) async fn chunk(
+        &self,
+        cluster: &Cluster,
+        base: &str,
+        bucket: &str,
+        id: &ChunkId,
+        timeout: Duration,
+    ) -> Result<Option<Bytes>, String> {
+        let path = format!("/v1/chunks/{bucket}/{id}");
+        let request = Self::signed(cluster, Method::GET, base, &path, Vec::new())?;
+        let call = async {
+            let response = self
+                .http
+                .request(request)
+                .await
+                .map_err(|e| format!("{base}{path}: {e}"))?;
+            let status = response.status();
+            if status == http::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(format!("{base}{path}: {status}"));
+            }
+            // No chunk file is larger than a largest chunk's.
+            let limit = usize::try_from(crate::blob::sealed_len(crate::chunk::MAX as u64))
+                .unwrap_or(usize::MAX);
+            Limited::new(response.into_body(), limit)
+                .collect()
+                .await
+                .map(|body| Some(body.to_bytes()))
+                .map_err(|e| format!("{base}{path}: {e}"))
+        };
+        tokio::time::timeout(timeout, call)
+            .await
+            .map_err(|_| format!("{base}{path}: timed out"))?
     }
 
     /// Forwards an S3 request to another node's S3 endpoint unchanged (the signed `Host` stays)

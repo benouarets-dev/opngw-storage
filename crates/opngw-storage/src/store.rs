@@ -119,6 +119,8 @@ pub struct Storage {
     pub(crate) replication: crate::replication::State,
     /// Whether [`Storage::split_remaining`] was started.
     splitting: AtomicBool,
+    /// The scrub of chunk files (opngw ADR-0161 §3).
+    pub(crate) scrub: crate::scrub::State,
 }
 
 /// Keeps a freshly written blob from garbage collection until it is recorded.
@@ -167,6 +169,7 @@ impl Storage {
             pending: Mutex::new(HashSet::new()),
             replication: crate::replication::State::default(),
             splitting: AtomicBool::new(false),
+            scrub: crate::scrub::State::default(),
         });
         let removed = storage.collect_garbage().await?;
         if removed > 0 {
@@ -213,6 +216,7 @@ impl Storage {
     ) -> Result<usize, StorageError> {
         let age = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
         self.start_split();
+        self.start_scrub();
         let uploads = self
             .meta
             .uploads_before(now_millis().saturating_sub(age))

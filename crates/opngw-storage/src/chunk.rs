@@ -187,27 +187,20 @@ impl Chunks {
         if fs::try_exists(&target).await? {
             return Ok(false);
         }
-        let sealed = blob::seal_all(&chunk_key(key, id), *MAGIC, data);
-        let tmp = self
-            .root
-            .join("tmp")
-            .join(format!("{}.chunk", Uuid::new_v4().simple()));
-        let result = async {
-            let mut file = File::create(&tmp).await?;
-            file.write_all(&sealed).await?;
-            file.sync_all().await?;
-            drop(file);
-            if let Some(dir) = target.parent() {
-                fs::create_dir_all(dir).await?;
-            }
-            // A concurrent write of the same chunk renames identical bytes over it.
-            fs::rename(&tmp, &target).await
-        }
-        .await;
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp).await;
-        }
-        result.map(|()| true)
+        let sealed = blob::seal_all(&chunk_key_of(key, id), *MAGIC, data);
+        self.place(&target, &sealed).await.map(|()| true)
+    }
+
+    /// The first chunk of a manifest whose file is not there (blocking: a `stat` per chunk).
+    pub(crate) fn first_missing(
+        &self,
+        bucket: Uuid,
+        chunks: &[(ChunkId, u64)],
+    ) -> Option<(ChunkId, u64)> {
+        chunks
+            .iter()
+            .find(|(id, _)| !self.path(bucket, id).is_file())
+            .copied()
     }
 
     /// Whether a chunk file is there.
@@ -234,22 +227,94 @@ impl Chunks {
             return Ok(true);
         }
         let mut file = File::open(self.path(bucket, id)).await?;
-        blob::read_frames(&mut file, &chunk_key(key, id), size, range, tx).await
+        blob::read_frames(&mut file, &chunk_key_of(key, id), size, range, tx).await
     }
 
-    /// Checks every frame of a chunk file (as [`crate::blob`] does for imported blobs).
+    /// Checks a chunk file: every frame's tag, and that its plaintext has the chunk's id under
+    /// the bucket's chunk id key `chunk_key` (the scrub, opngw ADR-0161 §3).
     ///
     /// # Errors
     ///
-    /// Returns I/O errors, and `InvalidData` when the file is not that chunk.
+    /// Returns I/O errors (`NotFound` for a missing file), and `InvalidData` when the file is not
+    /// that chunk.
     pub async fn verify(
         &self,
         bucket: Uuid,
-        key: &DataKey,
+        (key, chunk_key): (&DataKey, &[u8; 32]),
         id: &ChunkId,
         size: u64,
     ) -> std::io::Result<()> {
-        blob::verify(&self.path(bucket, id), MAGIC, &chunk_key(key, id), size).await
+        let mut ids = hmac::Context::with_key(&ChunkId::key(chunk_key));
+        blob::verify(
+            &self.path(bucket, id),
+            MAGIC,
+            &chunk_key_of(key, id),
+            size,
+            |plain| ids.update(plain),
+        )
+        .await?;
+        same_id(ids, id)
+    }
+
+    /// Reads a chunk file as stored (encrypted), for copying it to another replica.
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O errors (`NotFound` for a missing chunk).
+    pub async fn read_raw(&self, bucket: Uuid, id: &ChunkId) -> std::io::Result<Vec<u8>> {
+        fs::read(self.path(bucket, id)).await
+    }
+
+    /// Stores a chunk file copied from another replica as it is (encrypted), after checking that
+    /// it holds `size` plaintext bytes, that every frame opens and that the plaintext has the id
+    /// `id`. A file already there is kept unless `replace` (the scrub replaces a damaged one);
+    /// returns whether it wrote one. The caller holds `id` ([`Chunks::hold`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O errors, and `InvalidData` when the copy is not that chunk.
+    pub async fn import(
+        &self,
+        bucket: Uuid,
+        (key, chunk_key): (&DataKey, &[u8; 32]),
+        (id, size): (&ChunkId, u64),
+        sealed: &[u8],
+        replace: bool,
+    ) -> std::io::Result<bool> {
+        let mut ids = hmac::Context::with_key(&ChunkId::key(chunk_key));
+        blob::verify_bytes(sealed, *MAGIC, &chunk_key_of(key, id), size, |plain| {
+            ids.update(plain);
+        })?;
+        same_id(ids, id)?;
+        let target = self.path(bucket, id);
+        if !replace && fs::try_exists(&target).await? {
+            return Ok(false);
+        }
+        self.place(&target, sealed).await.map(|()| true)
+    }
+
+    /// Writes `sealed` to `tmp/` and renames it to `target`.
+    async fn place(&self, target: &Path, sealed: &[u8]) -> std::io::Result<()> {
+        let tmp = self
+            .root
+            .join("tmp")
+            .join(format!("{}.chunk", Uuid::new_v4().simple()));
+        let result = async {
+            let mut file = File::create(&tmp).await?;
+            file.write_all(sealed).await?;
+            file.sync_all().await?;
+            drop(file);
+            if let Some(dir) = target.parent() {
+                fs::create_dir_all(dir).await?;
+            }
+            // A concurrent write of the same chunk renames identical bytes over it.
+            fs::rename(&tmp, target).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp).await;
+        }
+        result
     }
 
     /// Removes a chunk file unless a write holds it; returns whether it is gone. Runs under the
@@ -436,8 +501,20 @@ impl Writer {
     }
 }
 
-fn chunk_key(key: &DataKey, id: &ChunkId) -> aead::LessSafeKey {
+fn chunk_key_of(key: &DataKey, id: &ChunkId) -> aead::LessSafeKey {
     blob::derive_key(key, &id.0, b"opngw-storage chunk v1")
+}
+
+/// Whether the plaintext hashed into `ids` has the id `id`.
+fn same_id(ids: hmac::Context, id: &ChunkId) -> std::io::Result<()> {
+    if ids.sign().as_ref() == id.0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "chunk data does not match its id",
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -509,7 +586,10 @@ mod tests {
         assert_eq!(second.chunks, written.chunks);
         assert_eq!(chunks.files(bucket).await.unwrap().len(), files);
         for (id, size) in &written.chunks {
-            chunks.verify(bucket, &key, id, *size).await.unwrap();
+            chunks
+                .verify(bucket, (&key, &chunk_key), id, *size)
+                .await
+                .unwrap();
         }
 
         // Small and empty objects.
@@ -539,8 +619,87 @@ mod tests {
         assert!(!raw.windows(4).any(|w| w == b"tiny"));
         raw[9] ^= 1;
         std::fs::write(&path, raw).unwrap();
-        assert!(chunks.verify(bucket, &key, &id, size).await.is_err());
+        assert!(
+            chunks
+                .verify(bucket, (&key, &chunk_key), &id, size)
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn imports_only_the_chunk_it_names() {
+        let root = std::env::temp_dir().join(format!("opngw-chunk-{}", Uuid::new_v4()));
+        let (source, target) = (Chunks::new(&root.join("a")), Chunks::new(&root.join("b")));
+        for dir in [&root.join("a"), &root.join("b")] {
+            std::fs::create_dir_all(dir.join("tmp")).unwrap();
+        }
+        let (bucket, key, chunk_key) = (Uuid::new_v4(), [3u8; 32], [4u8; 32]);
+        let keys = (&key, &chunk_key);
+        let mut writer = source.writer(bucket, &key, &chunk_key);
+        writer.write(&noise(200_000, 7)).await.unwrap();
+        let (written, _held) = writer.finish().await.unwrap();
+        let (id, size) = written.chunks[0];
+        let raw = source.read_raw(bucket, &id).await.unwrap();
+
+        // A flipped bit, a cut-off copy and another chunk's file under this id are refused.
+        let mut flipped = raw.clone();
+        flipped[100] ^= 1;
+        let other = ChunkId([7; 32]);
+        for (bytes, name) in [
+            (&flipped[..], &id),
+            (&raw[..raw.len() - 1], &id),
+            (&raw[..], &other),
+        ] {
+            let imported = target
+                .import(bucket, keys, (name, size), bytes, false)
+                .await;
+            assert!(imported.is_err());
+        }
+        // Data sealed under the right key whose plaintext is not the id's is refused too.
+        let forged = blob::seal_all(
+            &chunk_key_of(&key, &other),
+            *MAGIC,
+            &noise(usize::try_from(size).unwrap(), 8),
+        );
+        let error = target
+            .import(bucket, keys, (&other, size), &forged, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "chunk data does not match its id");
+        assert_eq!(target.files(bucket).await.unwrap(), Vec::new());
+
+        // The real copy is stored once; a damaged local file is replaced only when asked.
+        assert!(
+            target
+                .import(bucket, keys, (&id, size), &raw, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !target
+                .import(bucket, keys, (&id, size), &raw, false)
+                .await
+                .unwrap()
+        );
+        std::fs::write(target.path(bucket, &id), &flipped).unwrap();
+        assert!(target.verify(bucket, keys, &id, size).await.is_err());
+        assert!(
+            target
+                .import(bucket, keys, (&id, size), &raw, true)
+                .await
+                .unwrap()
+        );
+        target.verify(bucket, keys, &id, size).await.unwrap();
+        std::fs::remove_file(target.path(bucket, &id)).unwrap();
+        let missing = target.verify(bucket, keys, &id, size).await.unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            target.first_missing(bucket, &[(id, size)]),
+            Some((id, size))
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

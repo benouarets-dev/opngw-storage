@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt as _;
 use uuid::Uuid;
 
-use super::{Meta, MetaError, MetaResult, decode_blobs};
+use super::{Meta, MetaError, MetaResult, decode_blobs, decode_data};
+use crate::chunk::ChunkId;
 
 /// Tombstones of deleted keys are kept this long (milliseconds).
 pub const TOMBSTONE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -37,18 +38,23 @@ pub struct Row {
 }
 
 impl Row {
-    /// The blobs it refers to, with their sizes.
+    /// The blobs it refers to, with their sizes (none for a row stored as chunks).
     ///
     /// # Errors
     ///
-    /// Returns [`MetaError::Corrupt`] for a malformed blob list, and
-    /// [`MetaError::ChunksNotReplicated`] for a row stored as chunks: replication moves blobs only
-    /// until opngw ADR-0161 §4 is in place, and must not apply such a row without its chunks.
+    /// Returns [`MetaError::Corrupt`] for a malformed blob list.
     pub fn blobs(&self) -> MetaResult<Vec<(Uuid, u64)>> {
-        if super::is_manifest(&self.blobs) {
-            return Err(MetaError::ChunksNotReplicated);
-        }
         decode_blobs(&self.blobs)
+    }
+
+    /// The chunks it refers to, with their sizes, in manifest order (none for a row stored as
+    /// blobs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetaError::Corrupt`] for a malformed manifest or blob list.
+    pub fn chunks(&self) -> MetaResult<Vec<(ChunkId, u64)>> {
+        Ok(decode_data(&self.blobs)?.1.unwrap_or_default())
     }
 }
 
@@ -76,6 +82,20 @@ impl KeyState {
         let mut all = Vec::new();
         for row in self.current.iter().chain(&self.versions) {
             all.extend(row.blobs()?);
+        }
+        Ok(all)
+    }
+
+    /// Every chunk the key refers to with its size, each once (opngw ADR-0161 §4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetaError::Corrupt`] for a malformed manifest or blob list.
+    pub fn chunks(&self) -> MetaResult<Vec<(ChunkId, u64)>> {
+        let mut seen = HashSet::new();
+        let mut all = Vec::new();
+        for row in self.current.iter().chain(&self.versions) {
+            all.extend(row.chunks()?.into_iter().filter(|(id, _)| seen.insert(*id)));
         }
         Ok(all)
     }
@@ -331,20 +351,22 @@ impl Meta {
     }
 
     /// Replaces what is stored for a key with `state` if `rule` allows it; returns the blobs no
-    /// longer referenced, or `None` when the local state was kept.
+    /// longer referenced, or `None` when the local state was kept. The chunk counts follow the
+    /// manifests in the same transaction; the caller has the chunks' files in place and holds
+    /// them until this returns.
     ///
     /// # Errors
     ///
-    /// Returns [`MetaError::ChunksNotReplicated`] for a state with chunk manifests, or database
-    /// errors.
+    /// Returns [`MetaError::Corrupt`] for a malformed manifest or blob list, or database errors.
     pub async fn apply_key(
         &self,
         bucket: &str,
         state: &KeyState,
         rule: ApplyRule,
     ) -> MetaResult<Option<Vec<Uuid>>> {
-        // Refuses states with chunk manifests before anything is written.
+        // Refuses malformed blob lists and manifests before anything is written.
         state.blobs()?;
+        state.chunks()?;
         let mut tx = self.write(bucket).await?;
         let local: i64 = sqlx::query_scalar("SELECT rev FROM revs WHERE bucket = ? AND name = ?")
             .bind(bucket)

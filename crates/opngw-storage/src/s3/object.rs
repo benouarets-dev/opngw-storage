@@ -15,7 +15,7 @@ use super::{Ctx, MAX_OBJECT, S3Error, body, http_date, iso, multipart, parse_htt
 use crate::blob::DataKey;
 use crate::chunk::ChunkId;
 use crate::meta::{Condition, Data, Headers, Object, VersionLookup, Versioning};
-use crate::store::{Storage, now_millis};
+use crate::store::{Storage, Stored, now_millis};
 use crate::xml::escape;
 
 /// Headers stored with an object and returned on reads.
@@ -313,6 +313,13 @@ async fn get(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
     if ctx.method == Method::HEAD {
         return Ok(response.body(Body::empty()).unwrap_or_default());
     }
+    // A chunk the scrub could not repair, or a missing chunk file, fails the read before any
+    // data is sent (opngw ADR-0161 §3); damage found while streaming ends the stream.
+    if let Some(chunks) = &object.chunks
+        && !ctx.storage.chunks_readable(&bucket, chunks).await
+    {
+        return Err(S3Error::Internal);
+    }
     let stream = read(
         ctx.storage.clone(),
         &bucket,
@@ -599,33 +606,14 @@ async fn copy_bytes(
     source: Object,
     headers: Headers,
 ) -> Result<Object, S3Error> {
-    let mut writer = ctx.storage.writer(target, target.chunks).await?;
-    let mut stream = read(
-        ctx.storage.clone(),
+    let written = write_through(
+        ctx,
         source_bucket,
+        target,
         (source.blobs, source.chunks),
-        (0, source.size),
-    );
-    let mut failed = None;
-    while let Some(piece) = tokio_stream::StreamExt::next(&mut stream).await {
-        match piece {
-            Ok(piece) => {
-                if let Err(error) = writer.write(&piece).await {
-                    failed = Some(error);
-                    break;
-                }
-            }
-            Err(error) => {
-                failed = Some(error);
-                break;
-            }
-        }
-    }
-    if let Some(error) = failed {
-        writer.discard().await;
-        return Err(error.into());
-    }
-    let written = writer.finish().await?;
+        source.size,
+    )
+    .await?;
     let object = Object {
         key: key.to_owned(),
         size: written.size,
@@ -650,6 +638,39 @@ async fn copy_bytes(
     drop(written.hold);
     ctx.storage.release(replaced).await;
     Ok(object)
+}
+
+/// Reads `size` bytes of `data` from `source` and writes them to `target` the way it writes
+/// now (as chunks if `target.chunks`, otherwise as a blob), under the target's keys.
+pub(super) async fn write_through(
+    ctx: &Ctx,
+    source: &crate::Bucket,
+    target: &crate::Bucket,
+    data: Data,
+    size: u64,
+) -> Result<Stored, S3Error> {
+    let mut writer = ctx.storage.writer(target, target.chunks).await?;
+    let mut stream = read(ctx.storage.clone(), source, data, (0, size));
+    let mut failed = None;
+    while let Some(piece) = tokio_stream::StreamExt::next(&mut stream).await {
+        match piece {
+            Ok(piece) => {
+                if let Err(error) = writer.write(&piece).await {
+                    failed = Some(error);
+                    break;
+                }
+            }
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        }
+    }
+    if let Some(error) = failed {
+        writer.discard().await;
+        return Err(error.into());
+    }
+    Ok(writer.finish().await?)
 }
 
 #[cfg(test)]

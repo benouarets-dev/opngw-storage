@@ -12,6 +12,7 @@ mod client;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -24,8 +25,13 @@ pub use api::router;
 pub(crate) use client::Client;
 pub use client::FORWARDED;
 
+use crate::chunk::ChunkId;
 use crate::meta::{ApplyRule, Digest, KeyState, RevEntry, SettingsState, TOMBSTONE_MS};
 use crate::store::{Bucket, Storage, StorageError, now_millis};
+
+/// What this storage engine supports, for `ReplicaReport.capabilities`: `chunks` (it reads,
+/// replicates and scrubs objects stored as chunks, opngw ADR-0161 §4).
+pub const CAPABILITIES: &[&str] = &["chunks"];
 
 /// How long a read lease lasts.
 pub const LEASE: Duration = Duration::from_secs(6);
@@ -148,6 +154,13 @@ pub struct BucketHealth {
     pub active: bool,
     /// Primary only: the other replicas.
     pub replicas: Vec<ReplicaHealth>,
+    /// Chunks the scrub copied again from a replica since the process started.
+    pub scrub_repaired: u64,
+    /// Chunks the scrub found damaged and no replica could supply since the process started.
+    pub scrub_failed: u64,
+    /// Bytes the bucket's chunks and blobs take on this node ([`Storage::stored_bytes`]); only
+    /// [`Storage::replica_report`] fills it, [`Storage::replication_health`] leaves it 0.
+    pub stored_bytes: u64,
 }
 
 /// A follower as its primary sees it.
@@ -255,6 +268,8 @@ pub(crate) struct State {
     primary: Mutex<PrimaryState>,
     follower: Mutex<FollowerState>,
     pub(crate) client: Client,
+    /// Chunk files copied from other replicas.
+    fetched: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -465,6 +480,7 @@ impl Storage {
             .filter(|(_, p)| p.contains(me))
             .map(|(bucket, placement)| {
                 let primary = placement.primary() == Some(me);
+                let scrub = self.scrub_counters(bucket);
                 if !primary {
                     return BucketHealth {
                         bucket: bucket.clone(),
@@ -472,6 +488,9 @@ impl Storage {
                         primary,
                         active: self.replication.lease_valid(bucket, placement.epoch, now),
                         replicas: Vec::new(),
+                        scrub_repaired: scrub.repaired,
+                        scrub_failed: scrub.failed,
+                        stored_bytes: 0,
                     };
                 }
                 let active = self.replication.active(me, bucket, placement, now);
@@ -496,11 +515,62 @@ impl Storage {
                     primary,
                     active,
                     replicas,
+                    scrub_repaired: scrub.repaired,
+                    scrub_failed: scrub.failed,
+                    stored_bytes: 0,
                 }
             })
             .collect();
         all.sort_by(|a, b| a.bucket.cmp(&b.bucket));
         all
+    }
+
+    /// What a storage node reports per bucket (`BucketReport`): [`Storage::replication_health`]
+    /// with the bytes each bucket takes on this node. Capabilities are [`CAPABILITIES`].
+    pub async fn replica_report(&self) -> Vec<BucketHealth> {
+        let mut all = self.replication_health();
+        for health in &mut all {
+            health.stored_bytes = match self.stored_bytes(&health.bucket).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::warn!(bucket = health.bucket, %error, "measuring a bucket failed");
+                    0
+                }
+            };
+        }
+        all
+    }
+
+    /// Copies a chunk of `bucket` from another replica in its placement over the local file
+    /// (the scrub's repair, opngw ADR-0161 §3); returns whether one supplied a valid copy. The
+    /// caller holds the chunk.
+    pub(crate) async fn chunk_from_replicas(
+        &self,
+        bucket: &Bucket,
+        (id, size): (&ChunkId, u64),
+    ) -> bool {
+        let Some(config) = self.replication.config() else {
+            return false;
+        };
+        let Some(placement) = config.placements.get(&bucket.name) else {
+            return false;
+        };
+        for replica in placement.others(config.cluster.node) {
+            let Some(peer) = config.cluster.peer(replica.node) else {
+                continue;
+            };
+            match self
+                .fetch_chunk(&config.cluster, &peer.replication, bucket, (id, size), true)
+                .await
+            {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(bucket = bucket.name, chunk = %id, error, "copying a chunk failed");
+                }
+            }
+        }
+        false
     }
 
     /// Where a request for `bucket` is served: `read` for reads that followers may serve,
@@ -648,12 +718,15 @@ impl Storage {
         push: Push,
     ) -> Result<(), String> {
         let me = config.cluster.node;
+        // Followers copy at most every blob and chunk of the pushed keys.
         let bytes: u64 = push
             .keys
             .iter()
-            .filter_map(|k| k.blobs().ok())
-            .flatten()
-            .map(|(_, size)| size)
+            .map(|k| {
+                let blobs: u64 = k.blobs().unwrap_or_default().iter().map(|b| b.1).sum();
+                let chunks: u64 = k.chunks().unwrap_or_default().iter().map(|c| c.1).sum();
+                blobs + chunks
+            })
             .sum();
         let deadline =
             Instant::now() + PUSH_BASE + Duration::from_millis(bytes / (PUSH_RATE / 1000));
@@ -757,8 +830,49 @@ impl Storage {
         }
     }
 
-    /// Applies a key's state from another replica, copying the blobs this node lacks from
-    /// `source` first.
+    /// Copies a chunk file of `bucket` from the node at `source` (as stored, encrypted), checks
+    /// every frame and the chunk id, and stores it; `replace` replaces a file already there (the
+    /// scrub's repair). Returns `false` when `source` does not have it. The caller holds `id`.
+    pub(crate) async fn fetch_chunk(
+        &self,
+        cluster: &Cluster,
+        source: &str,
+        bucket: &Bucket,
+        (id, size): (&ChunkId, u64),
+        replace: bool,
+    ) -> Result<bool, String> {
+        let timeout = CALL + Duration::from_millis(size / (PUSH_RATE / 1000));
+        let Some(sealed) = self
+            .replication
+            .client
+            .chunk(cluster, source, &bucket.name, id, timeout)
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.chunks
+            .import(
+                bucket.id,
+                (&bucket.key, &bucket.chunk_key),
+                (id, size),
+                &sealed,
+                replace,
+            )
+            .await
+            .map_err(|e| format!("chunk {id} from {source}: {e}"))?;
+        self.replication.fetched.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Chunk files copied from other replicas since the process started (only chunks a node
+    /// lacked are copied, opngw ADR-0161 §4).
+    #[must_use]
+    pub fn chunks_fetched(&self) -> u64 {
+        self.replication.fetched.load(Ordering::Relaxed)
+    }
+
+    /// Applies a key's state from another replica, copying the blobs and chunks this node lacks
+    /// from `source` first (chunks it has are not copied again).
     async fn apply_remote(
         self: &Arc<Self>,
         cluster: &Cluster,
@@ -777,7 +891,31 @@ impl Storage {
         }
         let mut fetched = Vec::new();
         let mut holds = Vec::new();
+        let chunks = state.chunks().map_err(|e| e.to_string())?;
+        // Held before the files are looked for, until the state refers to them: collection
+        // either removed a file before (and it is copied) or leaves it alone.
+        let _held = self
+            .chunks
+            .hold(bucket.id, chunks.iter().map(|(id, _)| *id));
         let result = async {
+            if !chunks.is_empty() {
+                // The shard (and its directory) exists before chunk files go there.
+                self.meta
+                    .prepare(&bucket.name)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            for (id, size) in &chunks {
+                if self.chunks.exists(bucket.id, id).await {
+                    continue;
+                }
+                if !self
+                    .fetch_chunk(cluster, source, bucket, (id, *size), false)
+                    .await?
+                {
+                    return Err(format!("chunk {id} is not available from {source}"));
+                }
+            }
             for (id, size) in state.blobs().map_err(|e| e.to_string())? {
                 if self.blobs.exists(id).await {
                     continue;
@@ -820,6 +958,7 @@ impl Storage {
     /// process ends; storage nodes spawn it once.
     pub async fn run_replication(self: Arc<Self>) {
         self.start_split();
+        self.start_scrub();
         let leases = {
             let storage = Arc::clone(&self);
             async move {

@@ -1525,3 +1525,73 @@ async fn orphan_chunk_files_are_swept_after_the_grace_period() {
     assert_eq!(chunk_files(&dir, "dedup"), kept);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn uploads_of_chunks_complete_as_blobs_once_chunks_are_off() {
+    let (client, storage, dir) = chunk_setup().await;
+    let created = client
+        .send(Method::POST, "/dedup/late?uploads", &[], vec![])
+        .await
+        .text();
+    let upload = created
+        .split("<UploadId>")
+        .nth(1)
+        .and_then(|t| t.split('<').next())
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    let (first, second) = (noise(5 * 1024 * 1024, 23), noise(1000, 29));
+    let mut etags = Vec::new();
+    for (number, part) in [(1, &first), (2, &second)] {
+        let reply = client
+            .send(
+                Method::PUT,
+                &format!("/dedup/late?partNumber={number}&uploadId={upload}"),
+                &[],
+                part.clone(),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        etags.push(reply.header("etag").to_owned());
+    }
+    assert_ne!(chunk_files(&dir, "dedup"), Vec::<String>::new());
+    // A replica without chunk support joins: the control plane clears `chunks` mid-upload.
+    sync_chunked(&storage, &CHUNK_BUCKETS, 0, &[]).await;
+    let document = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+        etags[0], etags[1]
+    );
+    let done = client
+        .send(
+            Method::POST,
+            &format!("/dedup/late?uploadId={upload}"),
+            &[],
+            document.into_bytes(),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text());
+    assert!(done.text().contains("-2&quot;"), "{}", done.text());
+    let read = client.send(Method::GET, "/dedup/late", &[], vec![]).await;
+    assert_eq!(read.body, [first, second].concat());
+    assert_eq!(
+        read.header("etag"),
+        done.text()
+            .split("<ETag>")
+            .nth(1)
+            .map_or("", |t| t.split('<').next().unwrap_or(""))
+            .replace("&quot;", "\"")
+    );
+    // The object is a blob; the parts' chunks are no longer referred to.
+    let blobs: usize = std::fs::read_dir(dir.join("blobs"))
+        .unwrap()
+        .flatten()
+        .map(|d| std::fs::read_dir(d.path()).unwrap().count())
+        .sum();
+    assert_eq!(blobs, 1);
+    assert!(
+        chunk_rows(&dir, "dedup")
+            .await
+            .iter()
+            .all(|(_, refs)| *refs == 0)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1,6 +1,7 @@
 //! Multipart uploads: create, upload part, complete, abort, list parts. A completed object keeps
 //! its parts' blobs in order, or joins their chunk manifests; nothing is copied. Whether parts
-//! are written as chunks is decided when the upload starts.
+//! are written as chunks is decided when the upload starts; an upload of chunks that completes
+//! after its bucket stopped writing chunks is written again as a blob.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -10,7 +11,7 @@ use axum::response::Response;
 use http::StatusCode;
 use md5::Digest as _;
 
-use super::object::{stored_headers, write_condition};
+use super::object::{stored_headers, write_condition, write_through};
 use super::{Ctx, MAX_OBJECT, NS, S3Error, body, empty, iso, xml};
 use crate::meta::{Object, Part, Upload};
 use crate::store::now_millis;
@@ -175,6 +176,19 @@ pub(super) async fn complete(
         }
         size += part.size;
     }
+    let mut chunks = upload.chunks.then_some(chunks);
+    // The bucket stopped writing chunks while the upload ran (a replica without the capability
+    // joined, opngw ADR-0161 §4): its parts are read through and the object is written as a
+    // blob, so no manifest reaches that replica. The parts' chunks go with the upload.
+    let mut rewritten = None;
+    if !bucket.chunks
+        && let Some(manifest) = chunks.take()
+    {
+        let stored =
+            write_through(ctx, &bucket, &bucket, (Vec::new(), Some(manifest)), size).await?;
+        blobs.clone_from(&stored.blobs);
+        rewritten = Some(stored);
+    }
     let mut headers = upload.headers;
     headers.insert(
         "x-amz-mp-parts-count".to_owned(),
@@ -186,14 +200,24 @@ pub(super) async fn complete(
         etag: format!("{}-{}", crate::hex(&digests.finalize()), requested.len()),
         headers,
         blobs,
-        chunks: upload.chunks.then_some(chunks),
+        chunks,
         modified: now_millis(),
     };
-    let unused = ctx
+    let unused = match ctx
         .storage
         .meta
         .complete(&id, &bucket.name, &object, &write_condition(ctx, &bucket))
-        .await?;
+        .await
+    {
+        Ok(unused) => unused,
+        Err(error) => {
+            if let Some(stored) = rewritten {
+                ctx.storage.release(stored.blob_ids()).await;
+            }
+            return Err(error.into());
+        }
+    };
+    drop(rewritten);
     ctx.storage.release(unused).await;
     Ok(xml(format!(
         "<CompleteMultipartUploadResult xmlns=\"{NS}\"><Location>/{}/{}</Location><Bucket>{}</Bucket><Key>{}</Key><ETag>&quot;{}&quot;</ETag></CompleteMultipartUploadResult>",

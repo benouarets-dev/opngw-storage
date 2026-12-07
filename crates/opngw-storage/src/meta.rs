@@ -41,9 +41,6 @@ pub enum MetaError {
     /// The tenant's storage is full.
     #[error("quota exceeded")]
     QuotaExceeded,
-    /// A key's state refers to chunks, which replication does not move yet (opngw ADR-0161 §4).
-    #[error("objects stored as chunks are not replicated yet")]
-    ChunksNotReplicated,
 }
 
 type MetaResult<T> = Result<T, MetaError>;

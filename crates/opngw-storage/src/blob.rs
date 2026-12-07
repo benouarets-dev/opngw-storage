@@ -172,7 +172,7 @@ impl Blobs {
             }
             file.sync_all().await?;
             drop(file);
-            verify(&tmp, MAGIC, &blob_key(key, id), size).await?;
+            verify(&tmp, MAGIC, &blob_key(key, id), size, |_| {}).await?;
             let target = self.path(id);
             if let Some(dir) = target.parent() {
                 fs::create_dir_all(dir).await?;
@@ -373,12 +373,14 @@ fn invalid(what: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, what)
 }
 
-/// Checks every frame of the framed file at `path` (behind `magic`).
+/// Checks every frame of the framed file at `path` (behind `magic`), handing each frame's
+/// plaintext to `on_plain` in order.
 pub(crate) async fn verify(
     path: &Path,
     magic: &[u8; 8],
     key: &aead::LessSafeKey,
     size: u64,
+    mut on_plain: impl FnMut(&[u8]),
 ) -> std::io::Result<()> {
     let frames = frame_count(size);
     let mut file = File::open(path).await?;
@@ -393,8 +395,43 @@ pub(crate) async fn verify(
         let plain = usize::try_from((size - index * frame).min(frame)).unwrap_or(FRAME);
         let sealed = &mut buffer[..plain + TAG];
         file.read_exact(sealed).await?;
-        key.open_in_place(nonce(index), aad(index + 1 == frames), sealed)
-            .map_err(|_| invalid("frame fails authentication"))?;
+        on_plain(
+            key.open_in_place(nonce(index), aad(index + 1 == frames), sealed)
+                .map_err(|_| invalid("frame fails authentication"))?,
+        );
+    }
+    Ok(())
+}
+
+/// Checks a framed file held in memory as [`verify`] does: `magic`, exactly the length of `size`
+/// plaintext bytes, and every frame, handing each frame's plaintext to `plain` in order.
+pub(crate) fn verify_bytes(
+    sealed: &[u8],
+    magic: [u8; 8],
+    key: &aead::LessSafeKey,
+    size: u64,
+    mut plain: impl FnMut(&[u8]),
+) -> std::io::Result<()> {
+    if sealed.len() as u64 != sealed_len(size) {
+        return Err(invalid("framed file of the wrong length"));
+    }
+    let (found, mut rest) = sealed.split_at(magic.len());
+    if found != magic.as_slice() {
+        return Err(invalid("not a framed file of this kind"));
+    }
+    let frames = frame_count(size);
+    let frame = FRAME as u64;
+    let mut buffer = Vec::with_capacity(FRAME + TAG);
+    for index in 0..frames {
+        let length = usize::try_from((size - index * frame).min(frame)).unwrap_or(FRAME) + TAG;
+        let (this, next) = rest.split_at(length.min(rest.len()));
+        rest = next;
+        buffer.clear();
+        buffer.extend_from_slice(this);
+        plain(
+            key.open_in_place(nonce(index), aad(index + 1 == frames), &mut buffer)
+                .map_err(|_| invalid("frame fails authentication"))?,
+        );
     }
     Ok(())
 }

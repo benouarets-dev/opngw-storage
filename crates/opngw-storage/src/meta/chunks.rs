@@ -35,6 +35,48 @@ impl Meta {
         Ok(refs.map(uint))
     }
 
+    /// A page of `bucket`'s chunks in use (count above 0), by id, after `after`: ids and
+    /// plaintext sizes, for the scrub (opngw ADR-0161 §3).
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors, and [`super::MetaError::Corrupt`] for a malformed id.
+    pub(crate) async fn chunks_in_use(
+        &self,
+        bucket: &str,
+        after: Option<&ChunkId>,
+        limit: u32,
+    ) -> MetaResult<Vec<(ChunkId, u64)>> {
+        let pool = self.pool(bucket).await?;
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT id, size FROM chunks WHERE refs > 0 AND id > ? ORDER BY id LIMIT ?",
+        )
+        .bind(after.map_or_else(String::new, ToString::to_string))
+        .bind(i64::from(limit))
+        .fetch_all(&pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, size)| {
+                id.parse()
+                    .map(|id| (id, uint(size)))
+                    .map_err(|_| super::MetaError::Corrupt("chunk id"))
+            })
+            .collect()
+    }
+
+    /// How many of `bucket`'s chunks are in use.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub(crate) async fn chunks_in_use_count(&self, bucket: &str) -> MetaResult<u64> {
+        let pool = self.pool(bucket).await?;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM chunks WHERE refs > 0")
+            .fetch_one(&pool)
+            .await?;
+        Ok(uint(count))
+    }
+
     /// Collects `bucket`'s chunks under its shard's write lock, so no write commits a reference
     /// meanwhile: rows whose count has been 0 since before `unused_before` (Unix milliseconds),
     /// and the `orphans` (old files) without a row. `remove` removes a chunk's file and says
@@ -97,7 +139,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::chunk::ChunkId;
-    use crate::meta::{Condition, Meta, MetaError, Object};
+    use crate::meta::{Condition, Meta, Object};
 
     fn object(key: &str, chunks: &[(ChunkId, u64)]) -> Object {
         Object {
@@ -148,9 +190,12 @@ mod tests {
         );
         meta.delete_object("b", "k").await.unwrap();
         assert_eq!(refs(&x).await, Some(1));
-        // Replication refuses chunk manifests until opngw ADR-0161 §4.
+        // A key's state carries its manifests, each chunk once.
         let state = meta.key_state("b", "k").await.unwrap();
-        assert!(matches!(state.blobs(), Err(MetaError::ChunksNotReplicated)));
+        assert_eq!(state.blobs().unwrap(), Vec::new());
+        let mut chunks = state.chunks().unwrap();
+        chunks.sort();
+        assert_eq!(chunks, vec![(x, 5), (y, 6), (z, 7)]);
         for version in meta
             .list_versions("b", "", "", 100)
             .await

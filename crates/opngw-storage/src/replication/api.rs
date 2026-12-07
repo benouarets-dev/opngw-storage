@@ -22,6 +22,7 @@ use super::{
     PromiseReply, PromiseRequest, Push, RevReply, RevRequest, RevsRequest, SyncedReply,
     SyncedRequest, epoch_of, lock,
 };
+use crate::chunk::ChunkId;
 use crate::meta::ApplyRule;
 use crate::store::Storage;
 
@@ -199,6 +200,20 @@ async fn serve(storage: Arc<Storage>, request: Request) -> Result<Response, ApiE
                 .body(Body::from_stream(
                     tokio_stream::wrappers::ReceiverStream::new(rx),
                 ))?)
+        }
+        (&Method::GET, ["v1", "chunks", bucket, id]) => {
+            // A chunk file as stored (encrypted): the caller checks its frames and its id.
+            let info = storage.bucket(bucket).ok_or_else(not_found)?;
+            let id: ChunkId = id.parse().map_err(|_| not_found())?;
+            match storage.chunks.read_raw(info.id, &id).await {
+                Ok(bytes) => Ok(Response::builder()
+                    .header(http::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(bytes))?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(ApiError::new(StatusCode::NOT_FOUND, "no such chunk"))
+                }
+                Err(e) => Err(e.into()),
+            }
         }
         (method, ["v1", "buckets", bucket, call]) => {
             let bucket = (*bucket).to_owned();

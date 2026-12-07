@@ -1,6 +1,8 @@
 //! Replication within a region (opngw ADR-0139) with real listeners: three storage nodes, quorum
 //! writes through any node, a follower that misses writes and repairs, quorum reads without the
-//! primary, failover to a new primary, and a replacement node that fills.
+//! primary, failover to a new primary, and a replacement node that fills. Objects stored as
+//! chunks replicate by copying only the chunks a node lacks, and the scrub repairs damaged chunks
+//! from a replica (opngw ADR-0161 §3, §4).
 
 // Helpers of this test panic on setup failures like the test itself.
 #![allow(clippy::unwrap_used)]
@@ -37,6 +39,8 @@ struct Node {
     replication: SocketAddr,
     storage: Option<Arc<Storage>>,
     tasks: Vec<JoinHandle<()>>,
+    /// Whether the bucket writes chunks.
+    chunks: bool,
 }
 
 impl Node {
@@ -50,6 +54,7 @@ impl Node {
             replication: replication.local_addr().unwrap(),
             storage: None,
             tasks: Vec::new(),
+            chunks: false,
         }
     }
 
@@ -63,26 +68,7 @@ impl Node {
 
     async fn start(&mut self, peers: &[Peer], placement: &Placement) {
         let storage = Storage::open(&self.dir).await.unwrap();
-        storage
-            .sync(
-                vec![Bucket {
-                    id: Uuid::from_u128(77),
-                    name: BUCKET.to_owned(),
-                    tenant: TENANT,
-                    key: [9; 32],
-                    chunk_key: [10; 32],
-                    chunks: false,
-                }],
-                vec![AccessKey {
-                    id: "AKTEST".to_owned(),
-                    secret: "test-secret".to_owned(),
-                    tenant: TENANT,
-                    buckets: Vec::new(),
-                    write: true,
-                }],
-            )
-            .await
-            .unwrap();
+        self.sync(&storage).await;
         self.place(&storage, peers, placement).await;
         let s3 = TcpListener::bind(self.s3).await.unwrap();
         let replication_listener = TcpListener::bind(self.replication).await.unwrap();
@@ -94,6 +80,57 @@ impl Node {
         self.tasks
             .push(tokio::spawn(Arc::clone(&storage).run_replication()));
         self.storage = Some(storage);
+    }
+
+    /// Hands the bucket and the access key over, as the control plane does.
+    async fn sync(&self, storage: &Storage) {
+        storage
+            .sync(
+                vec![Bucket {
+                    id: Uuid::from_u128(77),
+                    name: BUCKET.to_owned(),
+                    tenant: TENANT,
+                    key: [9; 32],
+                    chunk_key: [10; 32],
+                    chunks: self.chunks,
+                }],
+                vec![AccessKey {
+                    id: "AKTEST".to_owned(),
+                    secret: "test-secret".to_owned(),
+                    tenant: TENANT,
+                    buckets: Vec::new(),
+                    write: true,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Switches the bucket to chunk writes (or back) on a running node.
+    async fn set_chunks(&mut self, chunks: bool) {
+        self.chunks = chunks;
+        self.sync(self.storage.as_ref().unwrap()).await;
+    }
+
+    fn storage(&self) -> &Arc<Storage> {
+        self.storage.as_ref().unwrap()
+    }
+
+    /// The bucket's chunk files on this node, by path.
+    fn chunk_files(&self) -> Vec<PathBuf> {
+        let dir = self
+            .dir
+            .join("buckets")
+            .join(Uuid::from_u128(77).to_string())
+            .join("chunks");
+        let mut files = Vec::new();
+        for shard in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            for entry in std::fs::read_dir(shard.path()).unwrap().flatten() {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        files
     }
 
     async fn place(&self, storage: &Arc<Storage>, peers: &[Peer], placement: &Placement) {
@@ -331,6 +368,217 @@ async fn three_nodes_replicate_repair_fail_over_and_refill() {
     );
 
     for node in [&mut b, &mut c, &mut d] {
+        node.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Pseudo-random bytes (xorshift), so content-defined cuts happen.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn chunk_objects_replicate_copying_only_missing_chunks() {
+    let root = std::env::temp_dir().join(format!("opngw-replication-{}", Uuid::new_v4()));
+    let mut a = Node::new(11, &root).await;
+    let mut b = Node::new(12, &root).await;
+    let mut c = Node::new(13, &root).await;
+    let mut d = Node::new(14, &root).await;
+    let peers = vec![a.peer(), b.peer(), c.peer(), d.peer()];
+    let first = placement(1, &[(&a, true), (&b, true), (&c, true)]);
+    a.start(&peers, &first).await;
+    b.start(&peers, &first).await;
+    c.start(&peers, &first).await;
+
+    // A blob object first; then the control plane switches the bucket to chunks (mixed bucket).
+    eventually("a blob write", || async {
+        s3(&a, Method::PUT, "blob.txt", b"stored as a blob").await.0 == StatusCode::OK
+    })
+    .await;
+    for node in [&mut a, &mut b, &mut c] {
+        node.set_chunks(true).await;
+    }
+    let big = noise(3 * 1024 * 1024 + 5, 1);
+    assert_eq!(s3(&a, Method::PUT, "big", &big).await.0, StatusCode::OK);
+    eventually("followers in sync", || async {
+        b.health().active && c.health().active
+    })
+    .await;
+    assert!(a.chunk_files().len() >= 2);
+    for node in [&b, &c] {
+        assert_eq!(s3(node, Method::GET, "big", b"").await.1, big);
+        assert_eq!(
+            s3(node, Method::GET, "blob.txt", b"").await.1,
+            b"stored as a blob"
+        );
+        // Every chunk file came from the primary, each once.
+        assert_eq!(node.chunk_files().len(), a.chunk_files().len());
+        assert_eq!(
+            node.storage().chunks_fetched(),
+            node.chunk_files().len() as u64
+        );
+    }
+
+    // The same data under another key copies nothing (the followers hold every chunk).
+    let fetched = b.storage().chunks_fetched();
+    assert_eq!(s3(&a, Method::PUT, "copy", &big).await.0, StatusCode::OK);
+    eventually("the copy on the follower", || async {
+        s3(&b, Method::GET, "copy", b"").await.1 == big
+    })
+    .await;
+    assert_eq!(b.storage().chunks_fetched(), fetched);
+
+    // A follower that missed writes repairs them, copying only the chunks it lacks.
+    c.stop().await;
+    let more = [&big[..], &noise(2 * 1024 * 1024, 2)].concat();
+    assert_eq!(s3(&a, Method::PUT, "more", &more).await.0, StatusCode::OK);
+    let files = c.chunk_files().len();
+    c.start(&peers, &first).await;
+    eventually("the returning follower in sync again", || async {
+        c.health().active
+    })
+    .await;
+    assert_eq!(s3(&c, Method::GET, "more", b"").await.1, more);
+    let copied = c.storage().chunks_fetched();
+    assert!(copied > 0);
+    assert_eq!(
+        c.chunk_files().len(),
+        files + usize::try_from(copied).unwrap()
+    );
+    assert!(c.chunk_files().len() < files + a.chunk_files().len());
+
+    // A replacement fills with every chunk (and the blob object).
+    let filling = placement(1, &[(&a, true), (&b, true), (&c, true), (&d, false)]);
+    d.chunks = true;
+    d.start(&peers, &filling).await;
+    for node in [&a, &b, &c] {
+        node.replace(&peers, &filling).await;
+    }
+    eventually("the replacement in sync", || async {
+        a.health()
+            .replicas
+            .iter()
+            .any(|r| r.node == d.id && r.in_sync)
+            && d.health().active
+    })
+    .await;
+    for (key, body) in [
+        ("big", &big[..]),
+        ("copy", &big[..]),
+        ("more", &more[..]),
+        ("blob.txt", &b"stored as a blob"[..]),
+    ] {
+        assert_eq!(s3(&d, Method::GET, key, b"").await.1, body, "{key}");
+    }
+    assert_eq!(d.chunk_files().len(), a.chunk_files().len());
+    assert_eq!(d.storage().chunks_fetched(), d.chunk_files().len() as u64);
+
+    // The report has what the agent sends: capabilities, bytes on disk, scrub counters.
+    assert_eq!(replication::CAPABILITIES, ["chunks"]);
+    let report = d.storage().replica_report().await;
+    let bucket = report.iter().find(|h| h.bucket == BUCKET).unwrap();
+    assert!(bucket.stored_bytes > more.len() as u64);
+    assert_eq!((bucket.scrub_repaired, bucket.scrub_failed), (0, 0));
+
+    for node in [&mut a, &mut b, &mut c, &mut d] {
+        node.stop().await;
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scrub_repairs_chunks_from_a_replica_and_counts_what_it_cannot() {
+    let root = std::env::temp_dir().join(format!("opngw-replication-{}", Uuid::new_v4()));
+    let mut a = Node::new(21, &root).await;
+    let mut b = Node::new(22, &root).await;
+    a.chunks = true;
+    b.chunks = true;
+    let peers = vec![a.peer(), b.peer()];
+    let both = placement(1, &[(&a, true), (&b, true)]);
+    a.start(&peers, &both).await;
+    b.start(&peers, &both).await;
+    let data = noise(2 * 1024 * 1024, 3);
+    eventually("a chunk write", || async {
+        s3(&a, Method::PUT, "obj", &data).await.0 == StatusCode::OK
+    })
+    .await;
+    eventually("the follower in sync", || async { b.health().active }).await;
+    let files = b.chunk_files();
+    assert!(files.len() >= 2);
+    let flip = |path: &PathBuf| {
+        let mut raw = std::fs::read(path).unwrap();
+        raw[20] ^= 1;
+        std::fs::write(path, raw).unwrap();
+    };
+    let counters = |node: &Node| {
+        let c = node.storage().scrub_counters(BUCKET);
+        (c.repaired, c.failed)
+    };
+
+    // A damaged chunk and a missing chunk file are copied again from the other replica.
+    flip(&files[0]);
+    std::fs::remove_file(&files[1]).unwrap();
+    assert_eq!(
+        b.storage().scrub_pass(Duration::ZERO).await.unwrap(),
+        files.len() as u64
+    );
+    assert_eq!(counters(&b), (2, 0));
+    assert_eq!(b.chunk_files(), files);
+    assert_eq!(s3(&b, Method::GET, "obj", b"").await.1, data);
+
+    // A chunk damaged on every replica stays failed, and reads that need it fail.
+    let on_a = a.chunk_files();
+    flip(&files[0]);
+    flip(&on_a[0]);
+    b.storage().scrub_pass(Duration::ZERO).await.unwrap();
+    assert_eq!(counters(&b), (2, 1));
+    assert_eq!(
+        s3(&b, Method::GET, "obj", b"").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    a.storage().scrub_pass(Duration::ZERO).await.unwrap();
+    assert_eq!(counters(&a), (0, 1));
+    assert_eq!(
+        s3(&a, Method::GET, "obj", b"").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let report = a.storage().replica_report().await;
+    assert_eq!(report[0].scrub_failed, 1);
+
+    // A chunk file missing everywhere fails the read too (and is counted once looked for).
+    std::fs::remove_file(&files[1]).unwrap();
+    std::fs::remove_file(&on_a[1]).unwrap();
+    assert_eq!(
+        s3(&a, Method::PUT, "small", b"tiny").await.0,
+        StatusCode::OK
+    );
+    let flipped = std::fs::read(&on_a[0]).unwrap();
+    // Even with the first chunk repaired by hand, the missing second one fails the read.
+    std::fs::write(&on_a[0], {
+        let mut raw = flipped;
+        raw[20] ^= 1;
+        raw
+    })
+    .unwrap();
+    a.storage().scrub_pass(Duration::ZERO).await.unwrap();
+    assert_eq!(counters(&a), (0, 2));
+    assert_eq!(
+        s3(&a, Method::GET, "obj", b"").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(s3(&a, Method::GET, "small", b"").await.1, b"tiny");
+
+    for node in [&mut a, &mut b] {
         node.stop().await;
     }
     let _ = std::fs::remove_dir_all(root);
