@@ -9,6 +9,9 @@ export CARGO_INCREMENTAL=0
 
 step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 
+step "Version matches the release tags"
+"$ROOT/scripts/check-version.sh"
+
 step "Rust: formatting"
 cargo fmt --all --check
 
