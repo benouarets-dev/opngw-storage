@@ -796,7 +796,7 @@ async fn bodies_are_checked() {
 }
 
 /// CRC64NVME trailers as current AWS SDKs (boto3 >= 1.36, the C++ SDK in pyarrow) send them by
-/// default on PutObject and UploadPart: validated, echoed, and a mismatch is `BadDigest`.
+/// default on `PutObject` and `UploadPart`: validated, echoed, and a mismatch is `BadDigest`.
 /// `jSnVw/bqjr4=` is CRC-64/NVME of "hello world" (check value 0xAE8B14860A799888).
 #[tokio::test]
 async fn crc64nvme_trailers_are_checked() {
