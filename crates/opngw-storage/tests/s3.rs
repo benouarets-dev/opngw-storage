@@ -795,6 +795,91 @@ async fn bodies_are_checked() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// CRC64NVME trailers as current AWS SDKs (boto3 >= 1.36, the C++ SDK in pyarrow) send them by
+/// default on PutObject and UploadPart: validated, echoed, and a mismatch is `BadDigest`.
+/// `jSnVw/bqjr4=` is CRC-64/NVME of "hello world" (check value 0xAE8B14860A799888).
+#[tokio::test]
+async fn crc64nvme_trailers_are_checked() {
+    let (client, _, dir) = setup().await;
+    let chunked = |checksum: &str| {
+        format!("5\r\nhello\r\n6\r\n world\r\n0\r\nx-amz-checksum-crc64nvme:{checksum}\r\n\r\n")
+            .into_bytes()
+    };
+    let headers = [
+        ("content-encoding", "aws-chunked"),
+        ("x-amz-decoded-content-length", "11"),
+        ("x-amz-trailer", "x-amz-checksum-crc64nvme"),
+        ("x-amz-sdk-checksum-algorithm", "CRC64NVME"),
+    ];
+    let put = client
+        .signed(
+            Method::PUT,
+            "/photos/nvme",
+            &headers,
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            chunked("jSnVw/bqjr4="),
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+    assert_eq!(put.header("x-amz-checksum-crc64nvme"), "jSnVw/bqjr4=");
+    let read = client.send(Method::GET, "/photos/nvme", &[], vec![]).await;
+    assert_eq!(read.body, b"hello world");
+    let forged = client
+        .signed(
+            Method::PUT,
+            "/photos/nvme",
+            &headers,
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            chunked("AAAAAAAAAAA="),
+        )
+        .await;
+    assert_eq!(code(&forged), "BadDigest");
+    // As a header, too.
+    let header = client
+        .send(
+            Method::PUT,
+            "/photos/nvme-header",
+            &[("x-amz-checksum-crc64nvme", "jSnVw/bqjr4=")],
+            b"hello world".to_vec(),
+        )
+        .await;
+    assert_eq!(header.status, StatusCode::OK, "{}", header.text());
+
+    // UploadPart with the trailer.
+    let created = client
+        .send(Method::POST, "/photos/parts?uploads", &[], vec![])
+        .await
+        .text();
+    let upload = created
+        .split("<UploadId>")
+        .nth(1)
+        .and_then(|t| t.split('<').next())
+        .unwrap_or("")
+        .to_owned();
+    let part = client
+        .signed(
+            Method::PUT,
+            &format!("/photos/parts?partNumber=1&uploadId={upload}"),
+            &headers,
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            chunked("jSnVw/bqjr4="),
+        )
+        .await;
+    assert_eq!(part.status, StatusCode::OK, "{}", part.text());
+    assert_eq!(part.header("x-amz-checksum-crc64nvme"), "jSnVw/bqjr4=");
+    let bad_part = client
+        .signed(
+            Method::PUT,
+            &format!("/photos/parts?partNumber=2&uploadId={upload}"),
+            &headers,
+            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            chunked("AAAAAAAAAAA="),
+        )
+        .await;
+    assert_eq!(code(&bad_part), "BadDigest");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn streaming_uploads_with_trailers() {
     let (client, _, dir) = setup().await;
