@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -100,6 +102,8 @@ pub struct Storage {
     pending: Mutex<HashSet<Uuid>>,
     /// Replication within the region (ADR-0139 of opngw).
     pub(crate) replication: crate::replication::State,
+    /// Whether [`Storage::split_remaining`] was started.
+    splitting: AtomicBool,
 }
 
 /// Keeps a freshly written blob from garbage collection until it is recorded.
@@ -125,8 +129,10 @@ pub(crate) fn now_millis() -> i64 {
 }
 
 impl Storage {
-    /// Opens the data directory: metadata in `meta.db`, blobs beside it. Blobs nothing refers
-    /// to (from interrupted writes or removed buckets) are removed.
+    /// Opens the data directory: metadata in `meta.db` and a shard per bucket in `buckets/`,
+    /// blobs beside them. Blobs nothing refers to (from interrupted writes or removed buckets)
+    /// are removed. Buckets whose metadata is still in `meta.db` are split on first use or by
+    /// [`Storage::split_remaining`]; opening does not wait for that.
     ///
     /// # Errors
     ///
@@ -139,6 +145,7 @@ impl Storage {
             state: RwLock::new(State::default()),
             pending: Mutex::new(HashSet::new()),
             replication: crate::replication::State::default(),
+            splitting: AtomicBool::new(false),
         });
         let removed = storage.collect_garbage().await?;
         if removed > 0 {
@@ -184,13 +191,14 @@ impl Storage {
         max_age: std::time::Duration,
     ) -> Result<usize, StorageError> {
         let age = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
-        let ids = self
+        self.start_split();
+        let uploads = self
             .meta
             .uploads_before(now_millis().saturating_sub(age))
             .await?;
         let mut expired = 0;
-        for id in ids {
-            match self.meta.abort(&id).await {
+        for (bucket, id) in uploads {
+            match self.meta.abort(&bucket, &id).await {
                 Ok(blobs) => {
                     self.release(blobs).await;
                     expired += 1;
@@ -261,7 +269,7 @@ impl Storage {
                         .stale_uploads(&bucket, &rule.prefix, days, now)
                         .await?
                     {
-                        match self.meta.abort(&id).await {
+                        match self.meta.abort(&bucket, &id).await {
                             Ok(blobs) => {
                                 self.release(blobs).await;
                                 removed += 1;
@@ -274,6 +282,42 @@ impl Storage {
             }
         }
         Ok(removed)
+    }
+
+    /// Moves the metadata of buckets still in the node database into their shards (opngw
+    /// ADR-0161 §1), one bucket at a time with a pause after each, so a node with many buckets
+    /// serves at once and converts over time (a bucket used before its turn is split on first
+    /// use). Storage nodes run it once in the background; [`Storage::expire_uploads`] and
+    /// [`Storage::run_replication`] start it if it is not running yet.
+    pub async fn split_remaining(self: Arc<Self>) {
+        match self.meta.remove_orphan_shards().await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "removed shards of removed buckets"),
+            Err(error) => tracing::warn!(%error, "removing shards of removed buckets failed"),
+        }
+        let mut split = 0usize;
+        loop {
+            match self.meta.split_next().await {
+                Ok(true) => split += 1,
+                Ok(false) => break,
+                Err(error) => {
+                    // Buckets left are split on first use, or by the next node start.
+                    tracing::warn!(%error, "splitting bucket metadata failed");
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if split > 0 {
+            tracing::info!(split, "bucket metadata moved into shards");
+        }
+    }
+
+    /// Starts [`Storage::split_remaining`] in the background, once.
+    pub(crate) fn start_split(self: &Arc<Self>) {
+        if !self.splitting.swap(true, Ordering::Relaxed) {
+            tokio::spawn(Arc::clone(self).split_remaining());
+        }
     }
 
     /// Removes blobs nothing refers to; returns how many.
@@ -382,5 +426,58 @@ impl Storage {
             .collect();
         buckets.sort_by(|a, b| a.name.cmp(&b.name));
         buckets
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::{Condition, Object};
+
+    async fn blob(storage: &Storage) -> Uuid {
+        let mut writer = storage.blobs.create(&[7; 32]).await.unwrap();
+        writer.write(b"abc").await.unwrap();
+        writer.finish().await.unwrap().id
+    }
+
+    #[tokio::test]
+    async fn garbage_collection_keeps_blobs_of_every_shard() {
+        let dir = std::env::temp_dir().join(format!("opngw-store-{}", Uuid::new_v4()));
+        let storage = Storage::open(&dir).await.unwrap();
+        let bucket = |name: &str| Bucket {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            tenant: Uuid::nil(),
+            key: [7; 32],
+        };
+        storage
+            .sync(vec![bucket("a"), bucket("b")], Vec::new())
+            .await
+            .unwrap();
+        let (kept, other, unused) = (
+            blob(&storage).await,
+            blob(&storage).await,
+            blob(&storage).await,
+        );
+        for (name, id) in [("a", kept), ("b", other)] {
+            let object = Object {
+                key: "k".to_owned(),
+                size: 3,
+                etag: "e".to_owned(),
+                headers: crate::meta::Headers::new(),
+                blobs: vec![(id, 3)],
+                modified: 1,
+            };
+            storage
+                .meta
+                .put_object(name, &object, &Condition::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(storage.collect_garbage().await.unwrap(), 1);
+        assert!(storage.blobs.exists(kept).await);
+        assert!(storage.blobs.exists(other).await);
+        assert!(!storage.blobs.exists(unused).await);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

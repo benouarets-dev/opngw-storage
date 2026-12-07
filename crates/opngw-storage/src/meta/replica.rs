@@ -274,8 +274,9 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn key_state(&self, bucket: &str, key: &str) -> MetaResult<KeyState> {
+        let pool = self.pool(bucket).await?;
         // One read transaction: a consistent snapshot of the key.
-        let mut tx = self.pool.begin().await?;
+        let mut tx = pool.begin().await?;
         let rev: Option<i64> =
             sqlx::query_scalar("SELECT rev FROM revs WHERE bucket = ? AND name = ?")
                 .bind(bucket)
@@ -313,11 +314,12 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn rev(&self, bucket: &str, key: &str) -> MetaResult<i64> {
+        let pool = self.pool(bucket).await?;
         Ok(
             sqlx::query_scalar("SELECT rev FROM revs WHERE bucket = ? AND name = ?")
                 .bind(bucket)
                 .bind(key)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&pool)
                 .await?
                 .unwrap_or(0),
         )
@@ -335,7 +337,7 @@ impl Meta {
         state: &KeyState,
         rule: ApplyRule,
     ) -> MetaResult<Option<Vec<Uuid>>> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         let local: i64 = sqlx::query_scalar("SELECT rev FROM revs WHERE bucket = ? AND name = ?")
             .bind(bucket)
             .bind(&state.name)
@@ -396,7 +398,7 @@ impl Meta {
         }
         Self::set_rev(&mut tx, bucket, &state.name, state.rev, state.is_deleted()).await?;
         Self::raise_seq(&mut tx, bucket, state.rev).await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         let kept: HashSet<Uuid> = state.blobs()?.into_iter().map(|(id, _)| id).collect();
         Ok(Some(
             ids(&old)?
@@ -413,7 +415,7 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn drop_key(&self, bucket: &str, key: &str, snapshot: i64) -> MetaResult<Vec<Uuid>> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         let local: i64 = sqlx::query_scalar("SELECT rev FROM revs WHERE bucket = ? AND name = ?")
             .bind(bucket)
             .bind(key)
@@ -439,7 +441,7 @@ impl Meta {
             .await?,
         );
         Self::set_rev(&mut tx, bucket, key, local, true).await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         Ok(ids(&old)?.into_iter().collect())
     }
 
@@ -449,7 +451,8 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn settings_state(&self, bucket: &str) -> MetaResult<SettingsState> {
-        let mut tx = self.pool.begin().await?;
+        let pool = self.pool(bucket).await?;
+        let mut tx = pool.begin().await?;
         let rev: Option<i64> =
             sqlx::query_scalar("SELECT settings_rev FROM replica_state WHERE bucket = ?")
                 .bind(bucket)
@@ -480,7 +483,7 @@ impl Meta {
         state: &SettingsState,
         rule: ApplyRule,
     ) -> MetaResult<bool> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         sqlx::query(
             "INSERT INTO replica_state (bucket) VALUES (?) ON CONFLICT (bucket) DO NOTHING",
         )
@@ -511,7 +514,7 @@ impl Meta {
             .execute(&mut *tx)
             .await?;
         Self::raise_seq(&mut tx, bucket, state.rev).await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         Ok(true)
     }
 
@@ -528,6 +531,7 @@ impl Meta {
         limit: u32,
         deleted: bool,
     ) -> MetaResult<Vec<RevEntry>> {
+        let pool = self.pool(bucket).await?;
         let rows: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT name, rev, deleted FROM revs WHERE bucket = ? AND name > ? \
              AND (deleted = 0 OR ? = 1) ORDER BY name LIMIT ?",
@@ -536,7 +540,7 @@ impl Meta {
         .bind(after)
         .bind(i64::from(deleted))
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await?;
         Ok(rows
             .into_iter()
@@ -560,6 +564,7 @@ impl Meta {
         after: &str,
         until: Option<&str>,
     ) -> MetaResult<Vec<RevEntry>> {
+        let pool = self.pool(bucket).await?;
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT name, rev FROM revs WHERE bucket = ?1 AND name > ?2 AND deleted = 0 \
              AND (?3 IS NULL OR name <= ?3) ORDER BY name",
@@ -567,7 +572,7 @@ impl Meta {
         .bind(bucket)
         .bind(after)
         .bind(until)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await?;
         Ok(rows
             .into_iter()
@@ -585,7 +590,8 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn digest(&self, bucket: &str) -> MetaResult<Digest> {
-        let mut conn = self.pool.acquire().await?;
+        let pool = self.pool(bucket).await?;
+        let mut conn = pool.acquire().await?;
         let settings: Option<i64> =
             sqlx::query_scalar("SELECT settings_rev FROM replica_state WHERE bucket = ?")
                 .bind(bucket)
@@ -618,11 +624,12 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn counters(&self, bucket: &str) -> MetaResult<ReplicaCounters> {
+        let pool = self.pool(bucket).await?;
         let row: Option<(i64, i64, i64, i64)> = sqlx::query_as(
             "SELECT promised, recovered, seq, settings_rev FROM replica_state WHERE bucket = ?",
         )
         .bind(bucket)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&pool)
         .await?;
         Ok(row.map_or_else(
             ReplicaCounters::default,
@@ -641,7 +648,7 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn promise(&self, bucket: &str, epoch: i64) -> MetaResult<i64> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         sqlx::query(
             "INSERT INTO replica_state (bucket) VALUES (?) ON CONFLICT (bucket) DO NOTHING",
         )
@@ -658,7 +665,7 @@ impl Meta {
             .bind(bucket)
             .fetch_one(&mut *tx)
             .await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         Ok(promised)
     }
 
@@ -669,7 +676,7 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn finish_recovery(&self, bucket: &str, epoch: i64) -> MetaResult<()> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         let max: Option<i64> = sqlx::query_scalar("SELECT MAX(rev) FROM revs WHERE bucket = ?")
             .bind(bucket)
             .fetch_one(&mut *tx)
@@ -681,7 +688,7 @@ impl Meta {
             .bind(bucket)
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         Ok(())
     }
 
@@ -691,12 +698,13 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn holds_data(&self, bucket: &str) -> MetaResult<bool> {
+        let pool = self.pool(bucket).await?;
         let any: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM revs WHERE bucket = ?1 UNION ALL SELECT 1 FROM uploads WHERE bucket = ?1 \
              LIMIT 1",
         )
         .bind(bucket)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&pool)
         .await?;
         Ok(any.is_some())
     }
@@ -708,7 +716,7 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn purge(&self, bucket: &str) -> MetaResult<()> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         for statement in [
             "DELETE FROM objects WHERE bucket = ?",
             "DELETE FROM versions WHERE bucket = ?",
@@ -722,7 +730,7 @@ impl Meta {
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         Ok(())
     }
 
@@ -732,13 +740,22 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn prune_tombstones(&self, before: i64) -> MetaResult<u64> {
-        Ok(
-            sqlx::query("DELETE FROM revs WHERE deleted = 1 AND changed < ?")
-                .bind(before)
-                .execute(&self.pool)
-                .await?
-                .rows_affected(),
-        )
+        const QUERY: &str = "DELETE FROM revs WHERE deleted = 1 AND changed < ?";
+        let mut pruned = sqlx::query(QUERY)
+            .bind(before)
+            .execute(&self.node)
+            .await?
+            .rows_affected();
+        for bucket in self.sharded().await? {
+            if let Some(pool) = self.shard(&bucket).await? {
+                pruned += sqlx::query(QUERY)
+                    .bind(before)
+                    .execute(&pool)
+                    .await?
+                    .rows_affected();
+            }
+        }
+        Ok(pruned)
     }
 }
 

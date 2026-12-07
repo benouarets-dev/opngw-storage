@@ -3,14 +3,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::str::FromStr as _;
-use std::time::Duration;
+use std::sync::Arc;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row as _, SqlitePool};
 use uuid::Uuid;
 
 mod replica;
+mod shards;
 mod versions;
 
 pub use replica::{
@@ -122,14 +121,22 @@ pub struct Quota {
 
 /// What a write replaces, so it does not count twice.
 enum Replacing<'a> {
-    Object { bucket: &'a str, key: &'a str },
-    Part { upload: &'a str, number: u32 },
+    Object {
+        bucket: &'a str,
+        key: &'a str,
+    },
+    Part {
+        bucket: &'a str,
+        upload: &'a str,
+        number: u32,
+    },
 }
 
-/// The metadata database.
+/// The metadata: the node database (the bucket list) and a shard per bucket (opngw ADR-0161 §1).
 #[derive(Debug, Clone)]
 pub struct Meta {
-    pool: SqlitePool,
+    node: SqlitePool,
+    shards: Arc<shards::Shards>,
 }
 
 fn int(value: u64) -> i64 {
@@ -180,69 +187,17 @@ fn part(row: &sqlx::sqlite::SqliteRow) -> MetaResult<Part> {
 }
 
 impl Meta {
-    /// Opens (and creates) the database at `path`.
+    /// Opens (and creates) the node database at `path`; the shards are in `buckets/` beside
+    /// it.
     ///
     /// # Errors
     ///
     /// Returns database errors.
     pub async fn open(path: &Path) -> MetaResult<Self> {
-        let options = SqliteConnectOptions::from_str("sqlite:")?
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .connect_with(options)
-            .await?;
-        MIGRATOR.run(&pool).await.map_err(sqlx::Error::from)?;
-        Ok(Self { pool })
-    }
-
-    /// A write transaction that holds the write lock from its start. A deferred transaction
-    /// that reads first fails at once (`SQLITE_BUSY`, no waiting) when another writer committed
-    /// in between; this one waits for the lock instead (`busy_timeout`).
-    async fn write(&self) -> MetaResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
-        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
-    }
-
-    /// Makes the stored buckets these (`name`, `id`). Removed buckets lose their objects and
-    /// uploads; returns whether any was removed.
-    ///
-    /// # Errors
-    ///
-    /// Returns database errors.
-    pub async fn set_buckets(&self, buckets: &[(String, Uuid)], now: i64) -> MetaResult<bool> {
-        let mut tx = self.write().await?;
-        let stored: Vec<(String, String)> = sqlx::query_as("SELECT name, id FROM buckets")
-            .fetch_all(&mut *tx)
-            .await?;
-        let mut removed = false;
-        for (name, id) in &stored {
-            // A bucket removed and created again (under a new id) starts empty.
-            let keep = buckets
-                .iter()
-                .any(|(n, i)| n == name && i.to_string() == *id);
-            if !keep {
-                sqlx::query("DELETE FROM buckets WHERE name = ?")
-                    .bind(name)
-                    .execute(&mut *tx)
-                    .await?;
-                removed = true;
-            }
-        }
-        for (name, id) in buckets {
-            sqlx::query("INSERT OR IGNORE INTO buckets (name, id, created) VALUES (?, ?, ?)")
-                .bind(name)
-                .bind(id.to_string())
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        Ok(removed)
+        Ok(Self {
+            node: shards::connect(path, 8).await?,
+            shards: Arc::new(shards::Shards::new(path)),
+        })
     }
 
     /// Creation time of each bucket (Unix milliseconds).
@@ -252,7 +207,7 @@ impl Meta {
     /// Returns database errors.
     pub async fn bucket_times(&self) -> MetaResult<BTreeMap<String, i64>> {
         let rows: Vec<(String, i64)> = sqlx::query_as("SELECT name, created FROM buckets")
-            .fetch_all(&self.pool)
+            .fetch_all(&self.node)
             .await?;
         Ok(rows.into_iter().collect())
     }
@@ -263,10 +218,11 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn object(&self, bucket: &str, key: &str) -> MetaResult<Option<Object>> {
+        let pool = self.pool(bucket).await?;
         sqlx::query("SELECT * FROM objects WHERE bucket = ? AND name = ?")
             .bind(bucket)
             .bind(key)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&pool)
             .await?
             .as_ref()
             .map(object)
@@ -284,7 +240,8 @@ impl Meta {
         new: &Object,
         condition: &Condition,
     ) -> MetaResult<Vec<Uuid>> {
-        let mut tx = self.write().await?;
+        let others = self.other_bytes(condition.quota.as_ref(), bucket).await?;
+        let mut tx = self.write(bucket).await?;
         let old = Self::current(&mut tx, bucket, &new.key, condition).await?;
         let mode = Self::versioning_in(&mut tx, bucket).await?;
         let kept = Self::keeps_current(&mut tx, bucket, &new.key, mode).await?;
@@ -292,55 +249,58 @@ impl Meta {
             bucket,
             key: if kept { "" } else { &new.key },
         };
-        Self::check_quota(&mut tx, condition.quota.as_ref(), new.size, &replacing).await?;
+        Self::check_quota(
+            &mut tx,
+            condition.quota.as_ref(),
+            others,
+            new.size,
+            &replacing,
+        )
+        .await?;
         let released = Self::retire(&mut tx, bucket, &new.key, mode, old).await?;
         Self::insert_object(&mut tx, bucket, new, &mode.new_version()).await?;
         Self::touch(&mut tx, bucket, &new.key).await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         crate::replication::note_key(bucket, &new.key);
         Ok(released)
     }
 
-    /// Refuses a write of `adding` bytes that takes the tenant over its quota. Runs inside the
-    /// write transaction, so concurrent writes cannot pass the limit together.
+    /// Refuses a write of `adding` bytes that takes the tenant over its quota: the bytes of the
+    /// written bucket, read inside the write transaction (so concurrent writes to it cannot pass
+    /// the limit together), and `others`, those of the tenant's other buckets
+    /// ([`Meta::other_bytes`]).
     async fn check_quota(
         tx: &mut sqlx::SqliteConnection,
         quota: Option<&Quota>,
+        others: u64,
         adding: u64,
         replacing: &Replacing<'_>,
     ) -> MetaResult<()> {
         let Some(quota) = quota else {
             return Ok(());
         };
-        let buckets = serde_json::to_string(&quota.buckets)
-            .map_err(|_| MetaError::Corrupt("bucket names"))?;
-        let (bucket, key) = match replacing {
-            Replacing::Object { bucket, key } => (*bucket, *key),
-            Replacing::Part { .. } => ("", ""),
-        };
-        let (upload, number) = match replacing {
-            Replacing::Part { upload, number } => (*upload, i64::from(*number)),
-            Replacing::Object { .. } => ("", -1),
+        let (bucket, key, upload, number) = match replacing {
+            Replacing::Object { bucket, key } => (*bucket, *key, "", -1),
+            Replacing::Part {
+                bucket,
+                upload,
+                number,
+            } => (*bucket, "", *upload, i64::from(*number)),
         };
         let used: i64 = sqlx::query_scalar(
             "SELECT
-               (SELECT COALESCE(SUM(size), 0) FROM objects
-                 WHERE bucket IN (SELECT value FROM json_each(?1))
-                   AND NOT (bucket = ?2 AND name = ?3))
-             + (SELECT COALESCE(SUM(size), 0) FROM versions
-                 WHERE bucket IN (SELECT value FROM json_each(?1)))
+               (SELECT COALESCE(SUM(size), 0) FROM objects WHERE bucket = ?1 AND name <> ?2)
+             + (SELECT COALESCE(SUM(size), 0) FROM versions WHERE bucket = ?1)
              + (SELECT COALESCE(SUM(p.size), 0) FROM parts p JOIN uploads u ON u.id = p.upload
-                 WHERE u.bucket IN (SELECT value FROM json_each(?1))
-                   AND NOT (p.upload = ?4 AND p.number = ?5))",
+                 WHERE u.bucket = ?1 AND NOT (p.upload = ?3 AND p.number = ?4))",
         )
-        .bind(buckets)
         .bind(bucket)
         .bind(key)
         .bind(upload)
         .bind(number)
         .fetch_one(&mut *tx)
         .await?;
-        if uint(used).saturating_add(adding) > quota.bytes {
+        if uint(used).saturating_add(others).saturating_add(adding) > quota.bytes {
             return Err(MetaError::QuotaExceeded);
         }
         Ok(())
@@ -412,7 +372,7 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn delete_object(&self, bucket: &str, key: &str) -> MetaResult<Vec<Uuid>> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         let mode = Self::versioning_in(&mut tx, bucket).await?;
         let current: Option<String> =
             sqlx::query_scalar("SELECT blobs FROM objects WHERE bucket = ? AND name = ?")
@@ -434,7 +394,7 @@ impl Meta {
             Self::add_delete_marker(&mut tx, bucket, key, &mode.new_version()).await?;
         }
         Self::touch(&mut tx, bucket, key).await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         crate::replication::note_key(bucket, key);
         Ok(released)
     }
@@ -451,6 +411,7 @@ impl Meta {
         after: &str,
         limit: u32,
     ) -> MetaResult<Vec<Entry>> {
+        let pool = self.pool(bucket).await?;
         let rows = sqlx::query(
             "SELECT name, size, etag, modified FROM objects
              WHERE bucket = ? AND name > ? AND name >= ? ORDER BY name LIMIT ?",
@@ -459,7 +420,7 @@ impl Meta {
         .bind(after)
         .bind(prefix)
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await?;
         rows.iter()
             .map(|row| {
@@ -479,6 +440,7 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn create_upload(&self, id: &str, upload: &Upload, now: i64) -> MetaResult<()> {
+        let pool = self.pool(&upload.bucket).await?;
         sqlx::query(
             "INSERT INTO uploads (id, bucket, name, headers, created) VALUES (?, ?, ?, ?, ?)",
         )
@@ -487,7 +449,7 @@ impl Meta {
         .bind(&upload.key)
         .bind(encode_headers(&upload.headers))
         .bind(now)
-        .execute(&self.pool)
+        .execute(&pool)
         .await?;
         Ok(())
     }
@@ -497,11 +459,12 @@ impl Meta {
     /// # Errors
     ///
     /// Returns database errors.
-    pub async fn upload(&self, id: &str) -> MetaResult<Option<Upload>> {
+    pub async fn upload(&self, bucket: &str, id: &str) -> MetaResult<Option<Upload>> {
+        let pool = self.pool(bucket).await?;
         let row: Option<(String, String, String)> =
             sqlx::query_as("SELECT bucket, name, headers FROM uploads WHERE id = ?")
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&pool)
                 .await?;
         row.map(|(bucket, key, headers)| {
             Ok(Upload {
@@ -520,11 +483,13 @@ impl Meta {
     /// Returns [`MetaError::NoSuchUpload`] when the upload is gone, or database errors.
     pub async fn put_part(
         &self,
+        bucket: &str,
         upload: &str,
         part: &Part,
         quota: Option<&Quota>,
     ) -> MetaResult<Option<Uuid>> {
-        let mut tx = self.write().await?;
+        let others = self.other_bytes(quota, bucket).await?;
+        let mut tx = self.write(bucket).await?;
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM uploads WHERE id = ?")
             .bind(upload)
             .fetch_optional(&mut *tx)
@@ -533,10 +498,11 @@ impl Meta {
             return Err(MetaError::NoSuchUpload);
         }
         let replacing = Replacing::Part {
+            bucket,
             upload,
             number: part.number,
         };
-        Self::check_quota(&mut tx, quota, part.size, &replacing).await?;
+        Self::check_quota(&mut tx, quota, others, part.size, &replacing).await?;
         let old: Option<String> =
             sqlx::query_scalar("SELECT blob FROM parts WHERE upload = ? AND number = ?")
                 .bind(upload)
@@ -556,7 +522,7 @@ impl Meta {
         .bind(part.modified)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         Ok(old.and_then(|b| Uuid::parse_str(&b).ok()))
     }
 
@@ -565,12 +531,19 @@ impl Meta {
     /// # Errors
     ///
     /// Returns database errors.
-    pub async fn parts(&self, upload: &str, after: u32, limit: u32) -> MetaResult<Vec<Part>> {
+    pub async fn parts(
+        &self,
+        bucket: &str,
+        upload: &str,
+        after: u32,
+        limit: u32,
+    ) -> MetaResult<Vec<Part>> {
+        let pool = self.pool(bucket).await?;
         sqlx::query("SELECT * FROM parts WHERE upload = ? AND number > ? ORDER BY number LIMIT ?")
             .bind(upload)
             .bind(i64::from(after))
             .bind(i64::from(limit))
-            .fetch_all(&self.pool)
+            .fetch_all(&pool)
             .await?
             .iter()
             .map(part)
@@ -590,7 +563,8 @@ impl Meta {
         new: &Object,
         condition: &Condition,
     ) -> MetaResult<Vec<Uuid>> {
-        let mut tx = self.write().await?;
+        let others = self.other_bytes(condition.quota.as_ref(), bucket).await?;
+        let mut tx = self.write(bucket).await?;
         let parts: Vec<String> = sqlx::query_scalar("SELECT blob FROM parts WHERE upload = ?")
             .bind(upload)
             .fetch_all(&mut *tx)
@@ -610,11 +584,18 @@ impl Meta {
             bucket,
             key: if kept { "" } else { &new.key },
         };
-        Self::check_quota(&mut tx, condition.quota.as_ref(), new.size, &replacing).await?;
+        Self::check_quota(
+            &mut tx,
+            condition.quota.as_ref(),
+            others,
+            new.size,
+            &replacing,
+        )
+        .await?;
         let mut unused = Self::retire(&mut tx, bucket, &new.key, mode, old).await?;
         Self::insert_object(&mut tx, bucket, new, &mode.new_version()).await?;
         Self::touch(&mut tx, bucket, &new.key).await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         crate::replication::note_key(bucket, &new.key);
         let used: HashSet<Uuid> = new.blobs.iter().map(|(id, _)| *id).collect();
         unused.extend(
@@ -631,8 +612,8 @@ impl Meta {
     /// # Errors
     ///
     /// Returns [`MetaError::NoSuchUpload`] or database errors.
-    pub async fn abort(&self, upload: &str) -> MetaResult<Vec<Uuid>> {
-        let mut tx = self.write().await?;
+    pub async fn abort(&self, bucket: &str, upload: &str) -> MetaResult<Vec<Uuid>> {
+        let mut tx = self.write(bucket).await?;
         let parts: Vec<String> = sqlx::query_scalar("SELECT blob FROM parts WHERE upload = ?")
             .bind(upload)
             .fetch_all(&mut *tx)
@@ -644,50 +625,73 @@ impl Meta {
         if deleted.rows_affected() == 0 {
             return Err(MetaError::NoSuchUpload);
         }
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         Ok(parts
             .iter()
             .filter_map(|b| Uuid::parse_str(b).ok())
             .collect())
     }
 
-    /// Ids of multipart uploads started before `before` (Unix milliseconds).
+    /// Multipart uploads (bucket, id) started before `before` (Unix milliseconds), up to 1000
+    /// per database.
     ///
     /// # Errors
     ///
     /// Returns database errors.
-    pub async fn uploads_before(&self, before: i64) -> MetaResult<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT id FROM uploads WHERE created < ? ORDER BY created LIMIT 1000",
-        )
-        .bind(before)
-        .fetch_all(&self.pool)
-        .await?)
+    pub async fn uploads_before(&self, before: i64) -> MetaResult<Vec<(String, String)>> {
+        const QUERY: &str =
+            "SELECT bucket, id FROM uploads WHERE created < ? ORDER BY created LIMIT 1000";
+        let mut uploads: Vec<(String, String)> = sqlx::query_as(QUERY)
+            .bind(before)
+            .fetch_all(&self.node)
+            .await?;
+        for bucket in self.sharded().await? {
+            if let Some(pool) = self.shard(&bucket).await? {
+                uploads.extend(
+                    sqlx::query_as::<_, (String, String)>(QUERY)
+                        .bind(before)
+                        .fetch_all(&pool)
+                        .await?,
+                );
+            }
+        }
+        Ok(uploads)
     }
 
-    /// Every blob objects and parts refer to.
+    /// Every blob objects and parts refer to, in the node database and in every shard (the node
+    /// database first, see [`Meta::sharded`]).
     ///
     /// # Errors
     ///
     /// Returns database errors.
     pub async fn referenced(&self) -> MetaResult<HashSet<Uuid>> {
         let mut ids = HashSet::new();
+        Self::referenced_in(&self.node, &mut ids).await?;
+        for bucket in self.sharded().await? {
+            if let Some(pool) = self.shard(&bucket).await? {
+                Self::referenced_in(&pool, &mut ids).await?;
+            }
+        }
+        Ok(ids)
+    }
+
+    async fn referenced_in(pool: &SqlitePool, ids: &mut HashSet<Uuid>) -> MetaResult<()> {
         let objects: Vec<String> = sqlx::query_scalar("SELECT blobs FROM objects")
-            .fetch_all(&self.pool)
+            .fetch_all(pool)
             .await?;
         for blobs in objects {
             ids.extend(decode_blobs(&blobs)?.into_iter().map(|(id, _)| id));
         }
         let versions: Vec<String> = sqlx::query_scalar("SELECT blobs FROM versions")
-            .fetch_all(&self.pool)
+            .fetch_all(pool)
             .await?;
         for blobs in versions {
             ids.extend(decode_blobs(&blobs)?.into_iter().map(|(id, _)| id));
         }
         let parts: Vec<String> = sqlx::query_scalar("SELECT blob FROM parts")
-            .fetch_all(&self.pool)
+            .fetch_all(pool)
             .await?;
         ids.extend(parts.iter().filter_map(|b| Uuid::parse_str(b).ok()));
-        Ok(ids)
+        Ok(())
     }
 }

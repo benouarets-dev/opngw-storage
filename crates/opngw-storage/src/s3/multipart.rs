@@ -47,7 +47,7 @@ async fn upload(ctx: &Ctx, bucket: &str, key: &str) -> Result<(String, Upload), 
     let upload = ctx
         .storage
         .meta
-        .upload(&id)
+        .upload(bucket, &id)
         .await?
         .filter(|u| u.bucket == bucket && u.key == key)
         .ok_or(S3Error::NoSuchUpload)?;
@@ -81,7 +81,12 @@ pub(super) async fn upload_part(
         modified: now_millis(),
     };
     let quota = ctx.storage.quota(&bucket);
-    let replaced = match ctx.storage.meta.put_part(&id, &part, quota.as_ref()).await {
+    let replaced = match ctx
+        .storage
+        .meta
+        .put_part(&bucket.name, &id, &part, quota.as_ref())
+        .await
+    {
         Ok(replaced) => replaced,
         Err(error) => {
             ctx.storage.release(vec![received.written.id]).await;
@@ -136,7 +141,7 @@ pub(super) async fn complete(
     let stored: HashMap<u32, Part> = ctx
         .storage
         .meta
-        .parts(&id, 0, MAX_PARTS)
+        .parts(&bucket.name, &id, 0, MAX_PARTS)
         .await?
         .into_iter()
         .map(|p| (p.number, p))
@@ -188,7 +193,7 @@ pub(super) async fn complete(
 pub(super) async fn abort(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
     let bucket = ctx.bucket(bucket, true)?;
     let (id, _) = upload(ctx, &bucket.name, key).await?;
-    let blobs = ctx.storage.meta.abort(&id).await?;
+    let blobs = ctx.storage.meta.abort(&bucket.name, &id).await?;
     ctx.storage.release(blobs).await;
     Ok(empty(StatusCode::NO_CONTENT))
 }
@@ -205,7 +210,11 @@ pub(super) async fn list_parts(ctx: &Ctx, bucket: &str, key: &str) -> Result<Res
         .and_then(|m| m.parse().ok())
         .unwrap_or(1000)
         .min(1000);
-    let mut parts = ctx.storage.meta.parts(&id, marker, max + 1).await?;
+    let mut parts = ctx
+        .storage
+        .meta
+        .parts(&bucket.name, &id, marker, max + 1)
+        .await?;
     let truncated = parts.len() > max as usize;
     parts.truncate(max as usize);
     let owner = ctx.key.tenant;

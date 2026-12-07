@@ -819,6 +819,7 @@ impl Storage {
     /// Keeps replication going: leases, recovery, repair and tombstone pruning. Runs until the
     /// process ends; storage nodes spawn it once.
     pub async fn run_replication(self: Arc<Self>) {
+        self.start_split();
         let leases = {
             let storage = Arc::clone(&self);
             async move {

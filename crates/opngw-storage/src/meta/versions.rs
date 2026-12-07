@@ -192,7 +192,8 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn versioning(&self, bucket: &str) -> MetaResult<Versioning> {
-        let mut conn = self.pool.acquire().await?;
+        let pool = self.pool(bucket).await?;
+        let mut conn = pool.acquire().await?;
         Self::versioning_in(&mut conn, bucket).await
     }
 
@@ -202,7 +203,7 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn set_versioning(&self, bucket: &str, enabled: bool) -> MetaResult<()> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         sqlx::query(
             "INSERT INTO bucket_settings (bucket, versioning) VALUES (?, ?) \
              ON CONFLICT (bucket) DO UPDATE SET versioning = excluded.versioning",
@@ -212,7 +213,7 @@ impl Meta {
         .execute(&mut *tx)
         .await?;
         Self::touch_settings(&mut tx, bucket).await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         crate::replication::note_settings(bucket);
         Ok(())
     }
@@ -223,10 +224,11 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn lifecycle(&self, bucket: &str) -> MetaResult<Lifecycle> {
+        let pool = self.pool(bucket).await?;
         let text: Option<String> =
             sqlx::query_scalar("SELECT lifecycle FROM bucket_settings WHERE bucket = ?")
                 .bind(bucket)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&pool)
                 .await?;
         text.map_or_else(
             || Ok(Vec::new()),
@@ -241,7 +243,7 @@ impl Meta {
     /// Returns database errors.
     pub async fn set_lifecycle(&self, bucket: &str, rules: &Lifecycle) -> MetaResult<()> {
         let text = serde_json::to_string(rules).map_err(|_| MetaError::Corrupt("lifecycle"))?;
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         sqlx::query(
             "INSERT INTO bucket_settings (bucket, lifecycle) VALUES (?, ?) \
              ON CONFLICT (bucket) DO UPDATE SET lifecycle = excluded.lifecycle",
@@ -251,7 +253,7 @@ impl Meta {
         .execute(&mut *tx)
         .await?;
         Self::touch_settings(&mut tx, bucket).await?;
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         crate::replication::note_settings(bucket);
         Ok(())
     }
@@ -268,12 +270,13 @@ impl Meta {
         key: &str,
         version: &str,
     ) -> MetaResult<VersionLookup> {
+        let pool = self.pool(bucket).await?;
         let current =
             sqlx::query("SELECT * FROM objects WHERE bucket = ? AND name = ? AND version = ?")
                 .bind(bucket)
                 .bind(key)
                 .bind(version)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&pool)
                 .await?;
         if let Some(row) = current {
             return Ok(VersionLookup::Object(super::object(&row)?));
@@ -283,7 +286,7 @@ impl Meta {
                 .bind(bucket)
                 .bind(key)
                 .bind(version)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&pool)
                 .await?;
         let Some(row) = row else {
             return Ok(VersionLookup::Missing);
@@ -307,11 +310,12 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn current_version(&self, bucket: &str, key: &str) -> MetaResult<Option<String>> {
+        let pool = self.pool(bucket).await?;
         Ok(
             sqlx::query_scalar("SELECT version FROM objects WHERE bucket = ? AND name = ?")
                 .bind(bucket)
                 .bind(key)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&pool)
                 .await?,
         )
     }
@@ -329,7 +333,7 @@ impl Meta {
         key: &str,
         version: &str,
     ) -> MetaResult<Option<Vec<Uuid>>> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         let current: Option<String> = sqlx::query_scalar(
             "DELETE FROM objects WHERE bucket = ? AND name = ? AND version = ? RETURNING blobs",
         )
@@ -390,7 +394,7 @@ impl Meta {
         if blobs.is_some() {
             Self::touch(&mut tx, bucket, key).await?;
         }
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         if blobs.is_some() {
             crate::replication::note_key(bucket, key);
         }
@@ -412,6 +416,7 @@ impl Meta {
         after: &str,
         limit: u32,
     ) -> MetaResult<(Vec<Version>, bool)> {
+        let pool = self.pool(bucket).await?;
         let keys: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM (SELECT name FROM objects WHERE bucket = ?1 \
              UNION SELECT name FROM versions WHERE bucket = ?1) \
@@ -422,7 +427,7 @@ impl Meta {
         .bind(after)
         .bind(prefix)
         .bind(i64::from(limit) + 1)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await?;
         let more = keys.len() > limit as usize;
         let mut out = Vec::new();
@@ -432,7 +437,7 @@ impl Meta {
             )
             .bind(bucket)
             .bind(key)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&pool)
             .await?;
             let had_current = current.is_some();
             if let Some(row) = current {
@@ -452,7 +457,7 @@ impl Meta {
             )
             .bind(bucket)
             .bind(key)
-            .fetch_all(&self.pool)
+            .fetch_all(&pool)
             .await?;
             for (i, row) in rows.iter().enumerate() {
                 out.push(Version {
@@ -475,10 +480,17 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn lifecycle_buckets(&self) -> MetaResult<Vec<(String, Lifecycle)>> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT bucket, lifecycle FROM bucket_settings WHERE lifecycle <> '[]'")
-                .fetch_all(&self.pool)
-                .await?;
+        const QUERY: &str = "SELECT bucket, lifecycle FROM bucket_settings WHERE lifecycle <> '[]'";
+        let mut rows: Vec<(String, String)> = sqlx::query_as(QUERY).fetch_all(&self.node).await?;
+        for bucket in self.sharded().await? {
+            if let Some(pool) = self.shard(&bucket).await? {
+                rows.extend(
+                    sqlx::query_as::<_, (String, String)>(QUERY)
+                        .fetch_all(&pool)
+                        .await?,
+                );
+            }
+        }
         rows.into_iter()
             .map(|(b, t)| {
                 Ok((
@@ -501,6 +513,7 @@ impl Meta {
         days: u32,
         now: i64,
     ) -> MetaResult<Vec<String>> {
+        let pool = self.pool(bucket).await?;
         Ok(sqlx::query_scalar(
             "SELECT name FROM objects WHERE bucket = ?1 AND substr(name, 1, length(?2)) = ?2 \
              AND modified < ?3 ORDER BY modified LIMIT 1000",
@@ -508,7 +521,7 @@ impl Meta {
         .bind(bucket)
         .bind(prefix)
         .bind(now - i64::from(days) * DAY_MS)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await?)
     }
 
@@ -525,7 +538,7 @@ impl Meta {
         days: u32,
         now: i64,
     ) -> MetaResult<Vec<Uuid>> {
-        let mut tx = self.write().await?;
+        let mut tx = self.write(bucket).await?;
         let stale: Vec<(String, String)> = sqlx::query_as(
             "SELECT name, version FROM versions WHERE bucket = ?1 \
              AND substr(name, 1, length(?2)) = ?2 AND replaced < ?3 ORDER BY replaced LIMIT 1000",
@@ -553,7 +566,7 @@ impl Meta {
         for name in &touched {
             Self::touch(&mut tx, bucket, name).await?;
         }
-        tx.commit().await?;
+        self.commit(bucket, tx).await?;
         for name in &touched {
             crate::replication::note_key(bucket, name);
         }
@@ -577,6 +590,7 @@ impl Meta {
         days: u32,
         now: i64,
     ) -> MetaResult<Vec<String>> {
+        let pool = self.pool(bucket).await?;
         Ok(sqlx::query_scalar(
             "SELECT id FROM uploads WHERE bucket = ?1 AND substr(name, 1, length(?2)) = ?2 \
              AND created < ?3 ORDER BY created LIMIT 1000",
@@ -584,7 +598,7 @@ impl Meta {
         .bind(bucket)
         .bind(prefix)
         .bind(now - i64::from(days) * DAY_MS)
-        .fetch_all(&self.pool)
+        .fetch_all(&pool)
         .await?)
     }
 
@@ -594,6 +608,7 @@ impl Meta {
     ///
     /// Returns database errors.
     pub async fn bucket_bytes(&self, bucket: &str) -> MetaResult<u64> {
+        let pool = self.pool(bucket).await?;
         let used: i64 = sqlx::query_scalar(
             "SELECT (SELECT COALESCE(SUM(size), 0) FROM objects WHERE bucket = ?1)
                   + (SELECT COALESCE(SUM(size), 0) FROM versions WHERE bucket = ?1)
@@ -601,7 +616,7 @@ impl Meta {
                        ON u.id = p.upload WHERE u.bucket = ?1)",
         )
         .bind(bucket)
-        .fetch_one(&self.pool)
+        .fetch_one(&pool)
         .await?;
         Ok(uint(used))
     }
