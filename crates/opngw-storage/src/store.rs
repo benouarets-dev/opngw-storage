@@ -1,15 +1,21 @@
-//! The storage engine: buckets and access keys from the control plane, metadata and blobs.
+//! The storage engine: buckets and access keys from the control plane, metadata, blobs and
+//! chunks.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use uuid::Uuid;
 
-use crate::blob::{Blobs, DataKey};
+use crate::blob::{self, Blobs, DataKey};
+use crate::chunk::{self, ChunkId, Chunks};
 use crate::meta::{Meta, MetaError};
+
+/// How long a chunk nothing refers to (or a chunk file without a row) stays before garbage
+/// collection removes it (opngw ADR-0161 §3); [`Storage::set_chunk_grace`] changes it in tests.
+pub const CHUNK_GRACE: Duration = Duration::from_hours(1);
 
 /// Engine errors.
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +40,11 @@ pub struct Bucket {
     pub tenant: Uuid,
     /// Data key encrypting its objects.
     pub key: DataKey,
+    /// HMAC key of its chunk ids (opngw ADR-0161 §2), separate from the data key.
+    pub chunk_key: [u8; 32],
+    /// Whether new objects are written as chunks (otherwise as blobs). Objects already stored
+    /// stay readable either way.
+    pub chunks: bool,
 }
 
 impl std::fmt::Debug for Bucket {
@@ -42,6 +53,7 @@ impl std::fmt::Debug for Bucket {
             .field("id", &self.id)
             .field("name", &self.name)
             .field("tenant", &self.tenant)
+            .field("chunks", &self.chunks)
             .finish_non_exhaustive()
     }
 }
@@ -97,6 +109,9 @@ struct State {
 pub struct Storage {
     pub(crate) meta: Meta,
     pub(crate) blobs: Blobs,
+    pub(crate) chunks: Chunks,
+    /// [`CHUNK_GRACE`] in milliseconds, unless a test changed it.
+    chunk_grace: AtomicU64,
     state: RwLock<State>,
     /// Blobs written but not yet recorded in the metadata (garbage collection skips them).
     pending: Mutex<HashSet<Uuid>>,
@@ -123,6 +138,10 @@ impl Drop for Hold {
     }
 }
 
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 pub(crate) fn now_millis() -> i64 {
     let now = time::OffsetDateTime::now_utc();
     i64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
@@ -142,6 +161,8 @@ impl Storage {
         let storage = Arc::new(Self {
             meta: Meta::open(&dir.join("meta.db")).await?,
             blobs: Blobs::open(dir).await?,
+            chunks: Chunks::new(dir),
+            chunk_grace: AtomicU64::new(millis(CHUNK_GRACE)),
             state: RwLock::new(State::default()),
             pending: Mutex::new(HashSet::new()),
             replication: crate::replication::State::default(),
@@ -207,9 +228,14 @@ impl Storage {
                 Err(e) => return Err(e.into()),
             }
         }
-        // Storage nodes call this periodically: the lifecycle rules run with it, so nodes need
-        // no new task to apply them.
+        // Storage nodes call this periodically: the lifecycle rules and chunk collection run
+        // with it, so nodes need no new task for them.
         expired += self.apply_lifecycle().await?;
+        match self.collect_chunks().await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "removed unreferenced chunks"),
+            Err(error) => tracing::warn!(%error, "collecting chunks failed"),
+        }
         Ok(expired)
     }
 
@@ -345,6 +371,109 @@ impl Storage {
         Ok(removed)
     }
 
+    /// Changes how long unreferenced chunks stay ([`CHUNK_GRACE`]); for tests.
+    pub fn set_chunk_grace(&self, grace: Duration) {
+        self.chunk_grace.store(millis(grace), Ordering::Relaxed);
+    }
+
+    /// Removes the chunks of every bucket that nothing has referred to for the grace period
+    /// ([`CHUNK_GRACE`]), and chunk files older than that without a row (left by a crash between
+    /// writing a chunk and committing the object); returns how many (opngw ADR-0161 §3). Each
+    /// bucket is checked under its shard's write lock, and chunks that writes in flight hold are
+    /// left alone. Blobs are collected by [`Storage::collect_garbage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns metadata or I/O errors.
+    pub async fn collect_chunks(&self) -> Result<usize, StorageError> {
+        let grace = self.chunk_grace.load(Ordering::Relaxed);
+        let cutoff = SystemTime::now()
+            .checked_sub(Duration::from_millis(grace))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let unused_before = now_millis().saturating_sub(i64::try_from(grace).unwrap_or(i64::MAX));
+        let buckets: HashMap<String, Uuid> = self
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .buckets
+            .values()
+            .map(|b| (b.name.clone(), b.id))
+            .collect();
+        let mut removed = 0;
+        for name in self.meta.sharded_buckets().await? {
+            let Some(&id) = buckets.get(&name) else {
+                continue;
+            };
+            // Files first: one written later is not old enough anyway. A bucket without chunk
+            // files has nothing to collect (and its shard is not opened for it).
+            let files = self.chunks.files(id).await?;
+            if files.is_empty() {
+                continue;
+            }
+            let orphans: Vec<ChunkId> = files
+                .into_iter()
+                .filter(|f| f.modified <= cutoff)
+                .map(|f| f.id)
+                .collect();
+            removed += self
+                .meta
+                .collect_chunks(&name, unused_before, &orphans, |chunk| {
+                    self.chunks
+                        .remove_unless_held(id, chunk)
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%chunk, %error, "removing a chunk failed");
+                            false
+                        })
+                })
+                .await?;
+        }
+        Ok(removed)
+    }
+
+    /// The bytes a bucket's data takes on this node's disk: its chunk files and the blob files
+    /// its objects, versions and parts refer to (encrypted, with their framing).
+    ///
+    /// # Errors
+    ///
+    /// Returns metadata or I/O errors.
+    pub async fn stored_bytes(&self, bucket: &str) -> Result<u64, StorageError> {
+        let Some(info) = self.bucket(bucket) else {
+            return Ok(0);
+        };
+        let mut bytes: u64 = self
+            .chunks
+            .files(info.id)
+            .await?
+            .iter()
+            .map(|f| f.len)
+            .sum();
+        for id in self.meta.bucket_blobs(bucket).await? {
+            bytes += self.blobs.stored_size(id).await;
+        }
+        Ok(bytes)
+    }
+
+    /// Starts writing an object's (or a part's) data in `bucket`: as chunks if `chunks`,
+    /// otherwise as a blob.
+    pub(crate) async fn writer(
+        self: &Arc<Self>,
+        bucket: &Bucket,
+        chunks: bool,
+    ) -> Result<DataWriter, StorageError> {
+        if chunks {
+            // The shard (and its directory) exists before chunk files go there.
+            self.meta.prepare(&bucket.name).await?;
+            return Ok(DataWriter::Chunks(Box::new(self.chunks.writer(
+                bucket.id,
+                &bucket.key,
+                &bucket.chunk_key,
+            ))));
+        }
+        let writer = self.blobs.create(&bucket.key).await?;
+        let hold = self.hold(writer.id());
+        Ok(DataWriter::Blob(Box::new(writer), hold))
+    }
+
     pub(crate) fn hold(self: &Arc<Self>, id: Uuid) -> Hold {
         self.pending
             .lock()
@@ -429,6 +558,93 @@ impl Storage {
     }
 }
 
+/// An object's data being written ([`Storage::writer`]).
+#[derive(Debug)]
+pub(crate) enum DataWriter {
+    Blob(Box<blob::Writer>, Hold),
+    Chunks(Box<chunk::Writer>),
+}
+
+/// What keeps written data from garbage collection until the metadata refers to it.
+#[derive(Debug)]
+pub(crate) struct Held {
+    _blob: Option<Hold>,
+    _chunks: Option<chunk::Held>,
+}
+
+/// Data a [`DataWriter`] stored.
+#[derive(Debug)]
+pub(crate) struct Stored {
+    pub size: u64,
+    pub md5: [u8; 16],
+    pub sha256: [u8; 32],
+    /// The blob, for data stored as a blob.
+    pub blobs: Vec<(Uuid, u64)>,
+    /// The manifest, for data stored as chunks.
+    pub chunks: Option<Vec<(ChunkId, u64)>>,
+    /// Drop it once the metadata is committed.
+    pub hold: Held,
+}
+
+impl Stored {
+    /// The blobs to remove when the data is not recorded after all (chunks are left to
+    /// collection: other writes may share them).
+    pub fn blob_ids(&self) -> Vec<Uuid> {
+        self.blobs.iter().map(|(id, _)| *id).collect()
+    }
+}
+
+impl DataWriter {
+    /// Adds plaintext.
+    pub async fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Blob(writer, _) => writer.write(data).await,
+            Self::Chunks(writer) => writer.write(data).await,
+        }
+    }
+
+    /// Finishes the data.
+    pub async fn finish(self) -> std::io::Result<Stored> {
+        match self {
+            Self::Blob(writer, hold) => {
+                let written = writer.finish().await?;
+                Ok(Stored {
+                    size: written.size,
+                    md5: written.md5,
+                    sha256: written.sha256,
+                    blobs: vec![(written.id, written.size)],
+                    chunks: None,
+                    hold: Held {
+                        _blob: Some(hold),
+                        _chunks: None,
+                    },
+                })
+            }
+            Self::Chunks(writer) => {
+                let (written, held) = writer.finish().await?;
+                Ok(Stored {
+                    size: written.size,
+                    md5: written.md5,
+                    sha256: written.sha256,
+                    blobs: Vec::new(),
+                    chunks: Some(written.chunks),
+                    hold: Held {
+                        _blob: None,
+                        _chunks: Some(held),
+                    },
+                })
+            }
+        }
+    }
+
+    /// Drops unfinished data (chunks already stored are left to collection).
+    pub async fn discard(self) {
+        if let Self::Blob(writer, _) = self {
+            writer.discard().await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +665,8 @@ mod tests {
             name: name.to_owned(),
             tenant: Uuid::nil(),
             key: [7; 32],
+            chunk_key: [8; 32],
+            chunks: false,
         };
         storage
             .sync(vec![bucket("a"), bucket("b")], Vec::new())
@@ -466,6 +684,7 @@ mod tests {
                 etag: "e".to_owned(),
                 headers: crate::meta::Headers::new(),
                 blobs: vec![(id, 3)],
+                chunks: None,
                 modified: 1,
             };
             storage

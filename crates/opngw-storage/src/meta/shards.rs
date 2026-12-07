@@ -29,6 +29,8 @@ fn options(path: &Path) -> MetaResult<SqliteConnectOptions> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
+        // `INSERT OR REPLACE` then fires the delete triggers that keep chunk counts.
+        .pragma("recursive_triggers", "ON")
         .busy_timeout(Duration::from_secs(5)))
 }
 
@@ -480,6 +482,7 @@ mod tests {
             etag: "e".to_owned(),
             headers: crate::meta::Headers::new(),
             blobs: vec![(blob, size)],
+            chunks: None,
             modified: 1,
         }
     }
@@ -678,6 +681,7 @@ mod tests {
             bucket: "b".to_owned(),
             key: "m".to_owned(),
             headers: crate::meta::Headers::new(),
+            chunks: false,
         };
         meta.create_upload("v", &upload, 0).await.unwrap();
         let big = Part {
@@ -685,6 +689,7 @@ mod tests {
             size: 2,
             etag: "e".to_owned(),
             blob: Uuid::new_v4(),
+            chunks: None,
             modified: 0,
         };
         assert!(matches!(

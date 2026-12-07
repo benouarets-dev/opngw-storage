@@ -1,15 +1,20 @@
 //! Object operations: put, get and head (ranges, conditions), delete, copy.
 
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::response::Response;
 use bytes::Bytes;
 use http::{Method, StatusCode};
+use md5::Digest as _;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
 
 use super::{Ctx, MAX_OBJECT, S3Error, body, http_date, iso, multipart, parse_http_date, xml};
 use crate::blob::DataKey;
-use crate::meta::{Condition, Headers, Object, VersionLookup, Versioning};
+use crate::chunk::ChunkId;
+use crate::meta::{Condition, Data, Headers, Object, VersionLookup, Versioning};
 use crate::store::{Storage, now_millis};
 use crate::xml::escape;
 
@@ -125,14 +130,15 @@ async fn put(ctx: &Ctx, bucket: &str, key: &str, body: Body) -> Result<Response,
     let bucket = ctx.bucket(bucket, true)?;
     let headers = stored_headers(ctx)?;
     let condition = write_condition(ctx, &bucket);
-    let received = body::blob(ctx, &bucket.key, body, MAX_OBJECT).await?;
+    let received = body::store(ctx, &bucket, bucket.chunks, body, MAX_OBJECT).await?;
     let etag = crate::hex(&received.written.md5);
     let object = Object {
         key: key.to_owned(),
         size: received.written.size,
         etag: etag.clone(),
         headers,
-        blobs: vec![(received.written.id, received.written.size)],
+        blobs: received.written.blobs.clone(),
+        chunks: received.written.chunks.clone(),
         modified: now_millis(),
     };
     let replaced = match ctx
@@ -143,11 +149,11 @@ async fn put(ctx: &Ctx, bucket: &str, key: &str, body: Body) -> Result<Response,
     {
         Ok(replaced) => replaced,
         Err(error) => {
-            ctx.storage.release(vec![received.written.id]).await;
+            ctx.storage.release(received.written.blob_ids()).await;
             return Err(error.into());
         }
     };
-    drop(received.hold);
+    drop(received.written.hold);
     ctx.storage.release(replaced).await;
     let mut response = Response::builder().header(http::header::ETAG, format!("\"{etag}\""));
     if let Some(version) = version_header(ctx, &bucket.name, key).await? {
@@ -307,41 +313,94 @@ async fn get(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
     if ctx.method == Method::HEAD {
         return Ok(response.body(Body::empty()).unwrap_or_default());
     }
-    let stream = read(ctx.storage.clone(), bucket.key, object.blobs, (start, end));
+    let stream = read(
+        ctx.storage.clone(),
+        &bucket,
+        (object.blobs, object.chunks),
+        (start, end),
+    );
     Ok(response.body(Body::from_stream(stream)).unwrap_or_default())
 }
 
-/// Streams bytes `start..end` of an object made of `blobs`.
+/// Streams bytes `start..end` of an object of `bucket` made of `data`.
 pub(super) fn read(
-    storage: std::sync::Arc<Storage>,
-    key: DataKey,
-    blobs: Vec<(uuid::Uuid, u64)>,
-    (start, end): (u64, u64),
+    storage: Arc<Storage>,
+    bucket: &crate::Bucket,
+    (blobs, chunks): Data,
+    range: (u64, u64),
 ) -> ReceiverStream<std::io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(4);
+    let (id, key) = (bucket.id, bucket.key);
     tokio::spawn(async move {
-        let mut offset = 0u64;
-        for (id, size) in blobs {
-            let (from, to) = (start.max(offset), end.min(offset + size));
-            if from < to {
-                match storage
-                    .blobs
-                    .read(&key, id, size, (from - offset, to - offset), &tx)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(error) => {
-                        tracing::error!(%id, %error, "reading a blob failed");
-                        let _ = tx.send(Err(error)).await;
-                        return;
-                    }
-                }
-            }
-            offset += size;
+        let result = match chunks {
+            Some(chunks) => read_chunks(&storage, id, &key, &chunks, range, &tx).await,
+            None => read_blobs(&storage, &key, &blobs, range, &tx).await,
+        };
+        if let Err(error) = result {
+            tracing::error!(bucket = %id, %error, "reading an object failed");
+            let _ = tx.send(Err(error)).await;
         }
     });
     ReceiverStream::new(rx)
+}
+
+async fn read_blobs(
+    storage: &Storage,
+    key: &DataKey,
+    blobs: &[(Uuid, u64)],
+    (start, end): (u64, u64),
+    tx: &mpsc::Sender<std::io::Result<Bytes>>,
+) -> std::io::Result<()> {
+    let mut offset = 0u64;
+    for (id, size) in blobs {
+        let (from, to) = (start.max(offset), end.min(offset + size));
+        if from < to
+            && !storage
+                .blobs
+                .read(key, *id, *size, (from - offset, to - offset), tx)
+                .await?
+        {
+            return Ok(());
+        }
+        offset += size;
+    }
+    Ok(())
+}
+
+/// Reads a range over a chunk manifest: offsets come from the sizes, a binary search finds the
+/// first chunk the range touches, and only the frames it touches are decrypted.
+async fn read_chunks(
+    storage: &Storage,
+    bucket: Uuid,
+    key: &DataKey,
+    chunks: &[(ChunkId, u64)],
+    (start, end): (u64, u64),
+    tx: &mpsc::Sender<std::io::Result<Bytes>>,
+) -> std::io::Result<()> {
+    let ends: Vec<u64> = chunks
+        .iter()
+        .scan(0u64, |total, (_, size)| {
+            *total += size;
+            Some(*total)
+        })
+        .collect();
+    let first = ends.partition_point(|e| *e <= start);
+    for ((id, size), chunk_end) in chunks.iter().zip(&ends).skip(first) {
+        let offset = chunk_end - size;
+        if offset >= end {
+            break;
+        }
+        let (from, to) = (start.max(offset), end.min(*chunk_end));
+        if from < to
+            && !storage
+                .chunks
+                .read(bucket, key, (id, *size), (from - offset, to - offset), tx)
+                .await?
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 async fn delete(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
@@ -464,13 +523,87 @@ async fn copy(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
     } else {
         source.headers.clone()
     };
-    // Re-encrypted under the target bucket's key: buckets never share blobs.
-    let mut writer = ctx.storage.blobs.create(&target.key).await?;
-    let hold = ctx.storage.hold(writer.id());
+    let object = if target.chunks
+        && source_bucket.id == target.id
+        && let Some(manifest) = source.chunks.clone()
+    {
+        copy_manifest(ctx, &target, key, &source, manifest, headers).await?
+    } else {
+        copy_bytes(ctx, &source_bucket, &target, key, source, headers).await?
+    };
+    Ok(xml(format!(
+        "<CopyObjectResult><LastModified>{}</LastModified><ETag>&quot;{}&quot;</ETag></CopyObjectResult>",
+        iso(object.modified),
+        escape(&object.etag)
+    )))
+}
+
+/// Copies an object stored as chunks within its bucket: the copy refers to the same chunks
+/// (their counts rise with its row), no bytes move (opngw ADR-0161 §2).
+async fn copy_manifest(
+    ctx: &Ctx,
+    bucket: &crate::Bucket,
+    key: &str,
+    source: &Object,
+    manifest: Vec<(ChunkId, u64)>,
+    headers: Headers,
+) -> Result<Object, S3Error> {
+    // The source's chunks stay until the copy refers to them, even if it is deleted meanwhile.
+    let hold = ctx
+        .storage
+        .chunks
+        .hold(bucket.id, manifest.iter().map(|(id, _)| *id));
+    // A copy's `ETag` is the MD5 of its data, as for a single upload: the source's unless that
+    // one is a multipart `ETag`, whose data is then read (not written) once to hash it.
+    let etag = if source.etag.len() == 32 && crate::unhex(&source.etag).is_some() {
+        source.etag.clone()
+    } else {
+        let mut stream = read(
+            ctx.storage.clone(),
+            bucket,
+            (Vec::new(), Some(manifest.clone())),
+            (0, source.size),
+        );
+        let mut md5 = md5::Md5::new();
+        while let Some(piece) = tokio_stream::StreamExt::next(&mut stream).await {
+            md5.update(piece?);
+        }
+        crate::hex(&md5.finalize())
+    };
+    let object = Object {
+        key: key.to_owned(),
+        size: source.size,
+        etag,
+        headers,
+        blobs: Vec::new(),
+        chunks: Some(manifest),
+        modified: now_millis(),
+    };
+    let replaced = ctx
+        .storage
+        .meta
+        .put_object(&bucket.name, &object, &quota_only(ctx, bucket))
+        .await?;
+    drop(hold);
+    ctx.storage.release(replaced).await;
+    Ok(object)
+}
+
+/// Copies an object by reading it and writing it again through the target bucket's write path:
+/// re-encrypted under the target's keys, as buckets never share blobs or chunks.
+async fn copy_bytes(
+    ctx: &Ctx,
+    source_bucket: &crate::Bucket,
+    target: &crate::Bucket,
+    key: &str,
+    source: Object,
+    headers: Headers,
+) -> Result<Object, S3Error> {
+    let mut writer = ctx.storage.writer(target, target.chunks).await?;
     let mut stream = read(
         ctx.storage.clone(),
-        source_bucket.key,
-        source.blobs,
+        source_bucket,
+        (source.blobs, source.chunks),
         (0, source.size),
     );
     let mut failed = None;
@@ -498,28 +631,25 @@ async fn copy(ctx: &Ctx, bucket: &str, key: &str) -> Result<Response, S3Error> {
         size: written.size,
         etag: crate::hex(&written.md5),
         headers,
-        blobs: vec![(written.id, written.size)],
+        blobs: written.blobs.clone(),
+        chunks: written.chunks.clone(),
         modified: now_millis(),
     };
     let replaced = match ctx
         .storage
         .meta
-        .put_object(&target.name, &object, &quota_only(ctx, &target))
+        .put_object(&target.name, &object, &quota_only(ctx, target))
         .await
     {
         Ok(replaced) => replaced,
         Err(error) => {
-            ctx.storage.release(vec![written.id]).await;
+            ctx.storage.release(written.blob_ids()).await;
             return Err(error.into());
         }
     };
-    drop(hold);
+    drop(written.hold);
     ctx.storage.release(replaced).await;
-    Ok(xml(format!(
-        "<CopyObjectResult><LastModified>{}</LastModified><ETag>&quot;{}&quot;</ETag></CopyObjectResult>",
-        iso(object.modified),
-        escape(&object.etag)
-    )))
+    Ok(object)
 }
 
 #[cfg(test)]

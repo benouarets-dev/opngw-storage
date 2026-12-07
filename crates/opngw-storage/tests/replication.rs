@@ -70,6 +70,8 @@ impl Node {
                     name: BUCKET.to_owned(),
                     tenant: TENANT,
                     key: [9; 32],
+                    chunk_key: [10; 32],
+                    chunks: false,
                 }],
                 vec![AccessKey {
                     id: "AKTEST".to_owned(),

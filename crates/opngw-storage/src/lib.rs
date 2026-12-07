@@ -1,5 +1,6 @@
 //! opngw object storage (M19, ADR-0060): an S3-compatible API subset with AWS Signature Version 4,
-//! objects encrypted at rest in blob files with a key per bucket, and metadata in SQLite.
+//! objects encrypted at rest in blob files or content-addressed chunks ([`chunk`], opngw
+//! ADR-0161) with a key per bucket, and metadata in SQLite.
 //!
 //! The control plane owns buckets and access keys; a storage node receives them with
 //! [`Storage::sync`] and serves the S3 API from [`s3::router`]. With [`Storage::set_cluster`] the
@@ -8,6 +9,7 @@
 
 pub mod blob;
 pub mod checksum;
+pub mod chunk;
 pub mod chunked;
 pub mod meta;
 pub mod replication;
@@ -16,7 +18,7 @@ pub mod sigv4;
 mod store;
 pub mod xml;
 
-pub use store::{AccessKey, Bucket, Storage, StorageError};
+pub use store::{AccessKey, Bucket, CHUNK_GRACE, Storage, StorageError};
 
 /// Lowercase hex of bytes.
 #[must_use]

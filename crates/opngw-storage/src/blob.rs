@@ -1,8 +1,8 @@
 //! Blob files: object data encrypted at rest. Each blob has its own AES-256-GCM key derived with
-//! HKDF from the bucket key and the blob id, and is split into chunks of [`CHUNK`] bytes, each
-//! sealed with its index as nonce and a flag marking the last one, so chunks cannot be reordered,
-//! swapped between blobs or cut off. Ranges decrypt only the chunks they touch; every chunk's tag
-//! is checked on read.
+//! HKDF from the bucket key and the blob id, and is split into frames of [`FRAME`] bytes, each
+//! sealed with its index as nonce and a flag marking the last one, so frames cannot be reordered,
+//! swapped between blobs or cut off. Ranges decrypt only the frames they touch; every frame's tag
+//! is checked on read. Chunk files ([`crate::chunk`]) use the same frames.
 
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,8 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-/// Plaintext bytes per chunk.
-pub const CHUNK: usize = 64 * 1024;
+/// Plaintext bytes per frame.
+pub const FRAME: usize = 64 * 1024;
 const TAG: usize = 16;
 const MAGIC: &[u8; 8] = b"OPNGWB1\0";
 
@@ -81,7 +81,7 @@ impl Blobs {
             target: self.path(id),
             file,
             key: blob_key(key, id),
-            buffer: Vec::with_capacity(CHUNK * 2),
+            buffer: Vec::with_capacity(FRAME * 2),
             index: 0,
             size: 0,
             md5: md5::Md5::new(),
@@ -139,7 +139,7 @@ impl Blobs {
     }
 
     /// Stores a blob copied from another replica as it is (encrypted), after checking that every
-    /// chunk opens with `key` and that it holds `size` plaintext bytes.
+    /// frame opens with `key` and that it holds `size` plaintext bytes.
     ///
     /// # Errors
     ///
@@ -151,7 +151,7 @@ impl Blobs {
         size: u64,
         mut pieces: mpsc::Receiver<std::io::Result<Bytes>>,
     ) -> std::io::Result<()> {
-        let expected = MAGIC.len() as u64 + size + chunk_count(size) * TAG as u64;
+        let expected = sealed_len(size);
         let tmp = self
             .root
             .join("tmp")
@@ -172,7 +172,7 @@ impl Blobs {
             }
             file.sync_all().await?;
             drop(file);
-            verify(&tmp, key, id, size).await?;
+            verify(&tmp, MAGIC, &blob_key(key, id), size).await?;
             let target = self.path(id);
             if let Some(dir) = target.parent() {
                 fs::create_dir_all(dir).await?;
@@ -191,43 +191,92 @@ impl Blobs {
     ///
     /// # Errors
     ///
-    /// Returns I/O errors, and `InvalidData` when a chunk fails authentication.
+    /// Returns I/O errors, and `InvalidData` when a frame fails authentication.
     pub async fn read(
         &self,
         key: &DataKey,
         id: Uuid,
         size: u64,
-        (start, end): (u64, u64),
+        range: (u64, u64),
         tx: &mpsc::Sender<std::io::Result<Bytes>>,
     ) -> std::io::Result<bool> {
-        if start >= end {
+        if range.0 >= range.1 {
             return Ok(true);
         }
-        let key = blob_key(key, id);
-        let chunks = chunk_count(size);
         let mut file = File::open(self.path(id)).await?;
-        let chunk = CHUNK as u64;
-        let mut buffer = vec![0u8; CHUNK + TAG];
-        for index in start / chunk..=(end - 1) / chunk {
-            let plain = usize::try_from((size - index * chunk).min(chunk)).unwrap_or(CHUNK);
-            let offset = MAGIC.len() as u64 + index * (chunk + TAG as u64);
-            file.seek(SeekFrom::Start(offset)).await?;
-            let sealed = &mut buffer[..plain + TAG];
-            file.read_exact(sealed).await?;
-            let opened = key
-                .open_in_place(nonce(index), aad(index + 1 == chunks), sealed)
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "blob chunk"))?;
-            let from = usize::try_from(start.saturating_sub(index * chunk)).unwrap_or(0);
-            let to = usize::try_from((end - index * chunk).min(chunk)).unwrap_or(CHUNK);
-            if tx
-                .send(Ok(Bytes::copy_from_slice(&opened[from..to])))
-                .await
-                .is_err()
-            {
-                return Ok(false);
-            }
+        read_frames(&mut file, &blob_key(key, id), size, range, tx).await
+    }
+
+    /// The size of a blob's file on disk; 0 for a missing one.
+    pub async fn stored_size(&self, id: Uuid) -> u64 {
+        fs::metadata(self.path(id)).await.map_or(0, |m| m.len())
+    }
+}
+
+/// Reads plaintext bytes `start..end` of the framed file `file` (a blob or a chunk, behind an
+/// 8-byte magic) holding `size` bytes sealed with `key` into `tx`; returns `false` when the
+/// receiver is gone.
+pub(crate) async fn read_frames(
+    file: &mut File,
+    key: &aead::LessSafeKey,
+    size: u64,
+    (start, end): (u64, u64),
+    tx: &mpsc::Sender<std::io::Result<Bytes>>,
+) -> std::io::Result<bool> {
+    if start >= end {
+        return Ok(true);
+    }
+    let frames = frame_count(size);
+    let frame = FRAME as u64;
+    let mut buffer = vec![0u8; FRAME + TAG];
+    for index in start / frame..=(end - 1) / frame {
+        let plain = usize::try_from((size - index * frame).min(frame)).unwrap_or(FRAME);
+        let offset = MAGIC.len() as u64 + index * (frame + TAG as u64);
+        file.seek(SeekFrom::Start(offset)).await?;
+        let sealed = &mut buffer[..plain + TAG];
+        file.read_exact(sealed).await?;
+        let opened = key
+            .open_in_place(nonce(index), aad(index + 1 == frames), sealed)
+            .map_err(|_| invalid("frame fails authentication"))?;
+        let from = usize::try_from(start.saturating_sub(index * frame)).unwrap_or(0);
+        let to = usize::try_from((end - index * frame).min(frame)).unwrap_or(FRAME);
+        if tx
+            .send(Ok(Bytes::copy_from_slice(&opened[from..to])))
+            .await
+            .is_err()
+        {
+            return Ok(false);
         }
-        Ok(true)
+    }
+    Ok(true)
+}
+
+/// Seals `data` in frames behind `magic`, all at once (chunks, which are small).
+pub(crate) fn seal_all(key: &aead::LessSafeKey, magic: [u8; 8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(usize::try_from(sealed_len(data.len() as u64)).unwrap_or(0));
+    out.extend_from_slice(&magic);
+    let frames = frame_count(data.len() as u64);
+    let mut pieces = data.chunks(FRAME);
+    for index in 0..frames {
+        let mut frame = pieces.next().unwrap_or_default().to_vec();
+        seal_frame(key, index, index + 1 == frames, &mut frame);
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+/// Bytes of a framed file holding `size` plaintext bytes.
+pub(crate) const fn sealed_len(size: u64) -> u64 {
+    MAGIC.len() as u64 + size + frame_count(size) * TAG as u64
+}
+
+fn seal_frame(key: &aead::LessSafeKey, index: u64, last: bool, frame: &mut Vec<u8>) {
+    // Sealing fails only for inputs far beyond a frame's size.
+    if key
+        .seal_in_place_append_tag(nonce(index), aad(last), frame)
+        .is_err()
+    {
+        unreachable!("a frame is within AES-GCM's limits");
     }
 }
 
@@ -270,25 +319,23 @@ impl Writer {
         self.md5.update(data);
         self.sha256.update(data);
         self.buffer.extend_from_slice(data);
-        // A full chunk is sealed only once more data follows: the last chunk carries the flag.
-        while self.buffer.len() > CHUNK {
-            let rest = self.buffer.split_off(CHUNK);
-            let chunk = std::mem::replace(&mut self.buffer, rest);
-            self.seal(chunk, false).await?;
+        // A full frame is sealed only once more data follows: the last frame carries the flag.
+        while self.buffer.len() > FRAME {
+            let rest = self.buffer.split_off(FRAME);
+            let frame = std::mem::replace(&mut self.buffer, rest);
+            self.seal(frame, false).await?;
         }
         Ok(())
     }
 
-    async fn seal(&mut self, mut chunk: Vec<u8>, last: bool) -> std::io::Result<()> {
-        self.key
-            .seal_in_place_append_tag(nonce(self.index), aad(last), &mut chunk)
-            .map_err(|_| std::io::Error::other("seal"))?;
-        self.file.write_all(&chunk).await?;
+    async fn seal(&mut self, mut frame: Vec<u8>, last: bool) -> std::io::Result<()> {
+        seal_frame(&self.key, self.index, last, &mut frame);
+        self.file.write_all(&frame).await?;
         self.index += 1;
         Ok(())
     }
 
-    /// Seals the last chunk and moves the blob into place.
+    /// Seals the last frame and moves the blob into place.
     ///
     /// # Errors
     ///
@@ -326,34 +373,38 @@ fn invalid(what: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, what)
 }
 
-/// Checks every chunk of the blob file at `path`.
-async fn verify(path: &Path, key: &DataKey, id: Uuid, size: u64) -> std::io::Result<()> {
-    let key = blob_key(key, id);
-    let chunks = chunk_count(size);
+/// Checks every frame of the framed file at `path` (behind `magic`).
+pub(crate) async fn verify(
+    path: &Path,
+    magic: &[u8; 8],
+    key: &aead::LessSafeKey,
+    size: u64,
+) -> std::io::Result<()> {
+    let frames = frame_count(size);
     let mut file = File::open(path).await?;
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic).await?;
-    if &magic != MAGIC {
-        return Err(invalid("not a blob"));
+    let mut found = [0u8; 8];
+    file.read_exact(&mut found).await?;
+    if &found != magic {
+        return Err(invalid("not a framed file of this kind"));
     }
-    let chunk = CHUNK as u64;
-    let mut buffer = vec![0u8; CHUNK + TAG];
-    for index in 0..chunks {
-        let plain = usize::try_from((size - index * chunk).min(chunk)).unwrap_or(CHUNK);
+    let frame = FRAME as u64;
+    let mut buffer = vec![0u8; FRAME + TAG];
+    for index in 0..frames {
+        let plain = usize::try_from((size - index * frame).min(frame)).unwrap_or(FRAME);
         let sealed = &mut buffer[..plain + TAG];
         file.read_exact(sealed).await?;
-        key.open_in_place(nonce(index), aad(index + 1 == chunks), sealed)
-            .map_err(|_| invalid("blob chunk"))?;
+        key.open_in_place(nonce(index), aad(index + 1 == frames), sealed)
+            .map_err(|_| invalid("frame fails authentication"))?;
     }
     Ok(())
 }
 
-/// Chunks of a blob of `size` bytes (an empty blob has one empty chunk).
-const fn chunk_count(size: u64) -> u64 {
+/// Frames of `size` bytes (empty data has one empty frame).
+const fn frame_count(size: u64) -> u64 {
     if size == 0 {
         1
     } else {
-        size.div_ceil(CHUNK as u64)
+        size.div_ceil(FRAME as u64)
     }
 }
 
@@ -376,10 +427,16 @@ impl hkdf::KeyType for KeyLength {
 }
 
 fn blob_key(key: &DataKey, id: Uuid) -> aead::LessSafeKey {
+    derive_key(key, id.as_bytes(), b"opngw-storage blob v1")
+}
+
+/// The AES-256-GCM key of one framed file: HKDF-SHA-256 over the bucket's data key with `salt`
+/// (the file's id) and `info` (what kind of file it is).
+pub(crate) fn derive_key(key: &DataKey, salt: &[u8], info: &[u8]) -> aead::LessSafeKey {
     let mut okm = [0u8; 32];
-    let filled = hkdf::Salt::new(hkdf::HKDF_SHA256, id.as_bytes())
+    let filled = hkdf::Salt::new(hkdf::HKDF_SHA256, salt)
         .extract(key)
-        .expand(&[b"opngw-storage blob v1"], KeyLength)
+        .expand(&[info], KeyLength)
         .and_then(|o| o.fill(&mut okm));
     debug_assert!(filled.is_ok());
     let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &okm)
@@ -413,10 +470,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("opngw-blob-{}", Uuid::new_v4()));
         let blobs = Blobs::open(&dir).await.unwrap_or_else(|e| panic!("{e}"));
         let key = [7u8; 32];
-        let data: Vec<u8> = (0..(CHUNK * 2 + 123))
+        let data: Vec<u8> = (0..(FRAME * 2 + 123))
             .map(|i| u8::try_from(i % 251).unwrap_or(0))
             .collect();
-        for size in [0, 1, CHUNK, CHUNK + 1, data.len()] {
+        for size in [0, 1, FRAME, FRAME + 1, data.len()] {
             let mut writer = blobs.create(&key).await.unwrap_or_else(|e| panic!("{e}"));
             for piece in data[..size].chunks(10_000) {
                 writer.write(piece).await.unwrap_or_else(|e| panic!("{e}"));

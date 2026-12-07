@@ -24,6 +24,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 name: "dev".to_owned(),
                 tenant,
                 key: [42; 32],
+                chunk_key: [43; 32],
+                chunks: true,
             }],
             vec![AccessKey {
                 id: "AKDEV".to_owned(),

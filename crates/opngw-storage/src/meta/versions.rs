@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use uuid::Uuid;
 
-use super::{Meta, MetaError, MetaResult, Object, decode_blobs, decode_headers, uint};
+use super::{Meta, MetaError, MetaResult, Object, decode_blobs, decode_data, decode_headers, uint};
 
 /// A bucket's versioning state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,12 +294,14 @@ impl Meta {
         if row.try_get::<i64, _>("delete_marker")? != 0 {
             return Ok(VersionLookup::DeleteMarker);
         }
+        let (blobs, chunks) = decode_data(row.try_get("blobs")?)?;
         Ok(VersionLookup::Object(Object {
             key: row.try_get("name")?,
             size: uint(row.try_get("size")?),
             etag: row.try_get("etag")?,
             headers: decode_headers(row.try_get("headers")?)?,
-            blobs: decode_blobs(row.try_get("blobs")?)?,
+            blobs,
+            chunks,
             modified: row.try_get("modified")?,
         }))
     }
@@ -642,6 +644,7 @@ mod tests {
             etag: "e".to_owned(),
             headers: super::super::Headers::new(),
             blobs: vec![(blob, 3)],
+            chunks: None,
             modified,
         }
     }

@@ -12,6 +12,7 @@ publish.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
+fastcdc = "5"
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

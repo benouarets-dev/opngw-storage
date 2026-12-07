@@ -9,29 +9,29 @@ use md5::Digest as _;
 use ring::digest;
 
 use super::{Ctx, S3Error};
-use crate::blob::{DataKey, Writer, Written};
+use crate::Bucket;
 use crate::checksum::{Algorithm, Hasher};
 use crate::chunked::Decoder;
 use crate::sigv4::Payload;
-use crate::store::Hold;
+use crate::store::{DataWriter, Stored};
 
-/// A body stored as a blob.
+/// A body stored as a blob or as chunks.
 pub(super) struct Received {
-    pub written: Written,
-    pub hold: Hold,
+    /// The data, held from garbage collection until `written.hold` is dropped.
+    pub written: Stored,
     /// The additional checksum, if the client sent one (echoed in the response).
     pub checksum: Option<(Algorithm, String)>,
 }
 
 enum Sink<'a> {
-    Blob(&'a mut Writer),
+    Data(&'a mut DataWriter),
     Memory(&'a mut Vec<u8>),
 }
 
 impl Sink<'_> {
     async fn write(&mut self, data: &[u8]) -> Result<(), S3Error> {
         match self {
-            Self::Blob(writer) => Ok(writer.write(data).await?),
+            Self::Data(writer) => Ok(writer.write(data).await?),
             Self::Memory(buffer) => {
                 buffer.extend_from_slice(data);
                 Ok(())
@@ -40,16 +40,16 @@ impl Sink<'_> {
     }
 }
 
-/// Stores the body as a blob of the bucket.
-pub(super) async fn blob(
+/// Stores the body in the bucket: as chunks if `chunks`, otherwise as a blob.
+pub(super) async fn store(
     ctx: &Ctx,
-    key: &DataKey,
+    bucket: &Bucket,
+    chunks: bool,
     body: Body,
     max: u64,
 ) -> Result<Received, S3Error> {
-    let mut writer = ctx.storage.blobs.create(key).await?;
-    let hold = ctx.storage.hold(writer.id());
-    let checksum = match pump(ctx, body, max, Sink::Blob(&mut writer)).await {
+    let mut writer = ctx.storage.writer(bucket, chunks).await?;
+    let checksum = match pump(ctx, body, max, Sink::Data(&mut writer)).await {
         Ok(checksum) => checksum,
         Err(error) => {
             writer.discard().await;
@@ -58,14 +58,10 @@ pub(super) async fn blob(
     };
     let written = writer.finish().await?;
     if let Err(error) = digests(ctx, &written.md5, &written.sha256) {
-        ctx.storage.release(vec![written.id]).await;
+        ctx.storage.release(written.blob_ids()).await;
         return Err(error);
     }
-    Ok(Received {
-        written,
-        hold,
-        checksum,
-    })
+    Ok(Received { written, checksum })
 }
 
 /// Reads a small body (an XML document) into memory.

@@ -1,5 +1,6 @@
 //! Multipart uploads: create, upload part, complete, abort, list parts. A completed object keeps
-//! its parts' blobs in order; nothing is copied.
+//! its parts' blobs in order, or joins their chunk manifests; nothing is copied. Whether parts
+//! are written as chunks is decided when the upload starts.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -29,6 +30,7 @@ pub(super) async fn create(ctx: &Ctx, bucket: &str, key: &str) -> Result<Respons
         bucket: bucket.name.clone(),
         key: key.to_owned(),
         headers: stored_headers(ctx)?,
+        chunks: bucket.chunks,
     };
     ctx.storage
         .meta
@@ -70,14 +72,19 @@ pub(super) async fn upload_part(
                 "Part number must be an integer between 1 and 10000, inclusive".to_owned(),
             )
         })?;
-    let (id, _) = upload(ctx, &bucket.name, key).await?;
-    let received = body::blob(ctx, &bucket.key, body, MAX_OBJECT).await?;
+    let (id, started) = upload(ctx, &bucket.name, key).await?;
+    let received = body::store(ctx, &bucket, started.chunks, body, MAX_OBJECT).await?;
     let etag = crate::hex(&received.written.md5);
     let part = Part {
         number,
         size: received.written.size,
         etag: etag.clone(),
-        blob: received.written.id,
+        blob: received
+            .written
+            .blobs
+            .first()
+            .map_or_else(uuid::Uuid::nil, |(id, _)| *id),
+        chunks: received.written.chunks.clone(),
         modified: now_millis(),
     };
     let quota = ctx.storage.quota(&bucket);
@@ -89,11 +96,11 @@ pub(super) async fn upload_part(
     {
         Ok(replaced) => replaced,
         Err(error) => {
-            ctx.storage.release(vec![received.written.id]).await;
+            ctx.storage.release(received.written.blob_ids()).await;
             return Err(error.into());
         }
     };
-    drop(received.hold);
+    drop(received.written.hold);
     ctx.storage.release(replaced.into_iter().collect()).await;
     let mut response = Response::builder().header(http::header::ETAG, format!("\"{etag}\""));
     if let Some((algorithm, value)) = received.checksum {
@@ -148,6 +155,7 @@ pub(super) async fn complete(
         .collect();
     let mut digests = md5::Md5::new();
     let mut blobs = Vec::with_capacity(requested.len());
+    let mut chunks = Vec::new();
     let mut size = 0u64;
     for (i, (number, etag)) in requested.iter().enumerate() {
         let part = stored
@@ -158,7 +166,13 @@ pub(super) async fn complete(
             return Err(S3Error::EntityTooSmall);
         }
         digests.update(crate::unhex(&part.etag).unwrap_or_default());
-        blobs.push((part.blob, part.size));
+        // Parts follow the upload's mode; the object joins their manifests (part boundaries cut
+        // chunks) and the counts move from the parts to it in the completing transaction.
+        match (&part.chunks, upload.chunks) {
+            (Some(manifest), true) => chunks.extend_from_slice(manifest),
+            (None, false) => blobs.push((part.blob, part.size)),
+            _ => return Err(S3Error::InvalidPart),
+        }
         size += part.size;
     }
     let mut headers = upload.headers;
@@ -172,6 +186,7 @@ pub(super) async fn complete(
         etag: format!("{}-{}", crate::hex(&digests.finalize()), requested.len()),
         headers,
         blobs,
+        chunks: upload.chunks.then_some(chunks),
         modified: now_millis(),
     };
     let unused = ctx

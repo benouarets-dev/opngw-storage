@@ -1,5 +1,6 @@
-//! Metadata in SQLite: buckets (from the control plane), objects with their blobs, multipart
-//! uploads and their parts. Keys are compared bytewise (UTF-8 order), as S3 lists them.
+//! Metadata in SQLite: buckets (from the control plane), objects with their blobs or chunk
+//! manifests, multipart uploads and their parts, and each bucket's chunks with their reference
+//! counts (opngw ADR-0161 §2). Keys are compared bytewise (UTF-8 order), as S3 lists them.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -8,6 +9,9 @@ use std::sync::Arc;
 use sqlx::{Row as _, SqlitePool};
 use uuid::Uuid;
 
+use crate::chunk::ChunkId;
+
+mod chunks;
 mod replica;
 mod shards;
 mod versions;
@@ -37,6 +41,9 @@ pub enum MetaError {
     /// The tenant's storage is full.
     #[error("quota exceeded")]
     QuotaExceeded,
+    /// A key's state refers to chunks, which replication does not move yet (opngw ADR-0161 §4).
+    #[error("objects stored as chunks are not replicated yet")]
+    ChunksNotReplicated,
 }
 
 type MetaResult<T> = Result<T, MetaError>;
@@ -55,8 +62,11 @@ pub struct Object {
     pub etag: String,
     /// Stored headers.
     pub headers: Headers,
-    /// Blobs and their sizes, in order.
+    /// Blobs and their sizes, in order (empty for an object stored as chunks).
     pub blobs: Vec<(Uuid, u64)>,
+    /// The chunk manifest (chunk ids and their sizes, in order) of an object stored as chunks;
+    /// `None` for one stored as blobs.
+    pub chunks: Option<Vec<(ChunkId, u64)>>,
     /// Last modification, Unix milliseconds.
     pub modified: i64,
 }
@@ -83,6 +93,8 @@ pub struct Upload {
     pub key: String,
     /// Headers for the object.
     pub headers: Headers,
+    /// Whether its parts are written as chunks.
+    pub chunks: bool,
 }
 
 /// An uploaded part.
@@ -94,8 +106,10 @@ pub struct Part {
     pub size: u64,
     /// MD5 hex.
     pub etag: String,
-    /// Blob.
+    /// Blob (nil for a part stored as chunks).
     pub blob: Uuid,
+    /// The chunk manifest of a part stored as chunks.
+    pub chunks: Option<Vec<(ChunkId, u64)>>,
     /// Upload time, Unix milliseconds.
     pub modified: i64,
 }
@@ -147,11 +161,48 @@ fn uint(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
-fn encode_blobs(blobs: &[(Uuid, u64)]) -> String {
-    serde_json::to_string(blobs).unwrap_or_else(|_| "[]".to_owned())
+/// A chunk manifest as stored: `{"chunks": [[id, size], ...]}`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Manifest {
+    chunks: Vec<(ChunkId, u64)>,
 }
 
+/// An object's data as stored in its `blobs` column: a JSON array of blobs, or a JSON object
+/// holding a chunk manifest (opngw ADR-0161 §2; see migration 0005).
+fn encode_data(blobs: &[(Uuid, u64)], chunks: Option<&[(ChunkId, u64)]>) -> String {
+    match chunks {
+        Some(chunks) => serde_json::to_string(&Manifest {
+            chunks: chunks.to_vec(),
+        })
+        .unwrap_or_else(|_| "{\"chunks\":[]}".to_owned()),
+        None => serde_json::to_string(blobs).unwrap_or_else(|_| "[]".to_owned()),
+    }
+}
+
+/// Whether a stored `blobs` (or `parts.blob`) value is a chunk manifest.
+fn is_manifest(text: &str) -> bool {
+    text.starts_with('{')
+}
+
+/// An object's data: its blobs, or (for one stored as chunks) its chunk manifest.
+pub(crate) type Data = (Vec<(Uuid, u64)>, Option<Vec<(ChunkId, u64)>>);
+
+/// The blobs and chunk manifest of a stored `blobs` value.
+fn decode_data(text: &str) -> MetaResult<Data> {
+    if is_manifest(text) {
+        let manifest: Manifest =
+            serde_json::from_str(text).map_err(|_| MetaError::Corrupt("chunk manifest"))?;
+        Ok((Vec::new(), Some(manifest.chunks)))
+    } else {
+        Ok((decode_blobs(text)?, None))
+    }
+}
+
+/// The blobs of a stored `blobs` value; none for a chunk manifest.
 fn decode_blobs(text: &str) -> MetaResult<Vec<(Uuid, u64)>> {
+    if is_manifest(text) {
+        return Ok(Vec::new());
+    }
     serde_json::from_str(text).map_err(|_| MetaError::Corrupt("blobs"))
 }
 
@@ -164,24 +215,33 @@ fn decode_headers(text: &str) -> MetaResult<Headers> {
 }
 
 fn object(row: &sqlx::sqlite::SqliteRow) -> MetaResult<Object> {
+    let (blobs, chunks) = decode_data(row.try_get("blobs")?)?;
     Ok(Object {
         key: row.try_get("name")?,
         size: uint(row.try_get("size")?),
         etag: row.try_get("etag")?,
         headers: decode_headers(row.try_get("headers")?)?,
-        blobs: decode_blobs(row.try_get("blobs")?)?,
+        blobs,
+        chunks,
         modified: row.try_get("modified")?,
     })
 }
 
 fn part(row: &sqlx::sqlite::SqliteRow) -> MetaResult<Part> {
-    let blob: String = row.try_get("blob")?;
+    let stored: String = row.try_get("blob")?;
+    let (blob, chunks) = if is_manifest(&stored) {
+        (Uuid::nil(), decode_data(&stored)?.1)
+    } else {
+        let blob = Uuid::parse_str(&stored).map_err(|_| MetaError::Corrupt("part blob"))?;
+        (blob, None)
+    };
     Ok(Part {
         number: u32::try_from(row.try_get::<i64, _>("number")?)
             .map_err(|_| MetaError::Corrupt("part number"))?,
         size: uint(row.try_get("size")?),
         etag: row.try_get("etag")?,
-        blob: Uuid::parse_str(&blob).map_err(|_| MetaError::Corrupt("part blob"))?,
+        blob,
+        chunks,
         modified: row.try_get("modified")?,
     })
 }
@@ -357,7 +417,7 @@ impl Meta {
         .bind(int(new.size))
         .bind(&new.etag)
         .bind(encode_headers(&new.headers))
-        .bind(encode_blobs(&new.blobs))
+        .bind(encode_data(&new.blobs, new.chunks.as_deref()))
         .bind(new.modified)
         .bind(version)
         .execute(&mut *tx)
@@ -442,13 +502,15 @@ impl Meta {
     pub async fn create_upload(&self, id: &str, upload: &Upload, now: i64) -> MetaResult<()> {
         let pool = self.pool(&upload.bucket).await?;
         sqlx::query(
-            "INSERT INTO uploads (id, bucket, name, headers, created) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO uploads (id, bucket, name, headers, created, chunks)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(&upload.bucket)
         .bind(&upload.key)
         .bind(encode_headers(&upload.headers))
         .bind(now)
+        .bind(i64::from(upload.chunks))
         .execute(&pool)
         .await?;
         Ok(())
@@ -461,22 +523,24 @@ impl Meta {
     /// Returns database errors.
     pub async fn upload(&self, bucket: &str, id: &str) -> MetaResult<Option<Upload>> {
         let pool = self.pool(bucket).await?;
-        let row: Option<(String, String, String)> =
-            sqlx::query_as("SELECT bucket, name, headers FROM uploads WHERE id = ?")
+        let row: Option<(String, String, String, i64)> =
+            sqlx::query_as("SELECT bucket, name, headers, chunks FROM uploads WHERE id = ?")
                 .bind(id)
                 .fetch_optional(&pool)
                 .await?;
-        row.map(|(bucket, key, headers)| {
+        row.map(|(bucket, key, headers, chunks)| {
             Ok(Upload {
                 bucket,
                 key,
                 headers: decode_headers(&headers)?,
+                chunks: chunks != 0,
             })
         })
         .transpose()
     }
 
-    /// Stores a part; returns the blob of the part it replaced.
+    /// Stores a part; returns the blob of the part it replaced (`None` also for one stored as
+    /// chunks: the chunks' counts drop with the row).
     ///
     /// # Errors
     ///
@@ -518,7 +582,10 @@ impl Meta {
         .bind(i64::from(part.number))
         .bind(int(part.size))
         .bind(&part.etag)
-        .bind(part.blob.to_string())
+        .bind(match &part.chunks {
+            Some(chunks) => encode_data(&[], Some(chunks)),
+            None => part.blob.to_string(),
+        })
         .bind(part.modified)
         .execute(&mut *tx)
         .await?;

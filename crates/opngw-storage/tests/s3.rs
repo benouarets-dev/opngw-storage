@@ -160,19 +160,20 @@ async fn sync(storage: &Storage, buckets: &[&str]) {
 
 /// Like `sync`, with bucket ids of another generation (buckets removed and created again).
 async fn sync_generation(storage: &Storage, buckets: &[&str], generation: u8) {
+    sync_chunked(storage, buckets, generation, &[]).await;
+}
+
+/// Like `sync_generation`; the buckets in `chunked` write new objects as chunks.
+async fn sync_chunked(storage: &Storage, buckets: &[&str], generation: u8, chunked: &[&str]) {
     let buckets = buckets
         .iter()
         .map(|name| Bucket {
-            id: Uuid::from_bytes({
-                let mut id = [generation; 16];
-                for (to, from) in id.iter_mut().zip(name.bytes()) {
-                    *to ^= from;
-                }
-                id
-            }),
+            id: bucket_id(name, generation),
             name: (*name).to_owned(),
             tenant: if *name == "theirs" { OTHER } else { TENANT },
             key: [name.len().try_into().unwrap_or(0); 32],
+            chunk_key: [name.len().try_into().unwrap_or(0) ^ 0x5a; 32],
+            chunks: chunked.contains(name),
         })
         .collect();
     let key = |id: &str, secret: &str, buckets: &[&str], write: bool| AccessKey {
@@ -192,6 +193,15 @@ async fn sync_generation(storage: &Storage, buckets: &[&str], generation: u8) {
         )
         .await
         .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The id `sync_generation` gives a bucket.
+fn bucket_id(name: &str, generation: u8) -> Uuid {
+    let mut id = [generation; 16];
+    for (to, from) in id.iter_mut().zip(name.bytes()) {
+        *to ^= from;
+    }
+    Uuid::from_bytes(id)
 }
 
 fn code(reply: &Reply) -> String {
@@ -1128,5 +1138,390 @@ async fn lifecycle_rules_are_stored_and_refused_when_unsupported() {
         .send(Method::GET, "/photos?lifecycle", &[], vec![])
         .await;
     assert_eq!(code(&none), "NoSuchLifecycleConfiguration");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Buckets of the chunk tests: `dedup` and `dedup2` write chunks.
+const CHUNK_BUCKETS: [&str; 5] = ["photos", "backups", "theirs", "dedup", "dedup2"];
+
+/// Pseudo-random bytes (xorshift), so content-defined cuts happen.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+/// Names of a bucket's chunk files.
+fn chunk_files(dir: &std::path::Path, bucket: &str) -> Vec<String> {
+    let root = dir
+        .join("buckets")
+        .join(bucket_id(bucket, 0).to_string())
+        .join("chunks");
+    let mut names = Vec::new();
+    for shard in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        for file in std::fs::read_dir(shard.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            names.push(file.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    names
+}
+
+/// The chunk table of a bucket's shard: id and reference count.
+async fn chunk_rows(dir: &std::path::Path, bucket: &str) -> Vec<(String, i64)> {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(
+            dir.join("buckets")
+                .join(bucket_id(bucket, 0).to_string())
+                .join("meta.db"),
+        )
+        .read_only(true);
+    let pool = sqlx::SqlitePool::connect_with(options)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let rows = sqlx::query_as("SELECT id, refs FROM chunks ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    pool.close().await;
+    rows
+}
+
+async fn chunk_setup() -> (Client, Arc<Storage>, std::path::PathBuf) {
+    let (client, storage, dir) = setup().await;
+    sync_chunked(&storage, &CHUNK_BUCKETS, 0, &["dedup", "dedup2"]).await;
+    (client, storage, dir)
+}
+
+#[tokio::test]
+async fn equal_uploads_share_chunks_until_collected() {
+    let (client, storage, dir) = chunk_setup().await;
+    let data = noise(6 * 1024 * 1024 + 321, 7);
+    for key in ["a", "b"] {
+        let reply = client
+            .send(Method::PUT, &format!("/dedup/{key}"), &[], data.clone())
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(reply.header("etag"), format!("\"{}\"", hex(&md5_of(&data))));
+    }
+    let files = chunk_files(&dir, "dedup");
+    assert!(files.len() >= 2, "{files:?}");
+    let rows = chunk_rows(&dir, "dedup").await;
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        files
+    );
+    assert!(rows.iter().all(|(_, refs)| *refs == 2), "{rows:?}");
+    // Nothing went to blobs.
+    assert!(
+        std::fs::read_dir(dir.join("blobs"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    let all = client.send(Method::GET, "/dedup/a", &[], vec![]).await;
+    assert_eq!(all.body, data);
+    // A chunk is at most 4 MiB: this range crosses at least one chunk boundary.
+    for (first, last) in [(100, 4 * 1024 * 1024 + 100), (3, 9), (5_000_000, 6_291_776)] {
+        let range = client
+            .send(
+                Method::GET,
+                "/dedup/b",
+                &[("range", &format!("bytes={first}-{last}"))],
+                vec![],
+            )
+            .await;
+        assert_eq!(range.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range.body, data[first..=last], "{first}-{last}");
+    }
+    let stored = storage.stored_bytes("dedup").await.unwrap();
+    assert!(stored > data.len() as u64 && stored < data.len() as u64 * 2);
+
+    // Equal data in another bucket gets other ids and files of its own.
+    client
+        .send(Method::PUT, "/dedup2/a", &[], data.clone())
+        .await;
+    let others = chunk_files(&dir, "dedup2");
+    assert_eq!(others.len(), files.len());
+    assert!(others.iter().all(|id| !files.contains(id)));
+
+    client.send(Method::DELETE, "/dedup/a", &[], vec![]).await;
+    assert!(
+        chunk_rows(&dir, "dedup")
+            .await
+            .iter()
+            .all(|(_, refs)| *refs == 1)
+    );
+    client.send(Method::DELETE, "/dedup/b", &[], vec![]).await;
+    assert!(
+        chunk_rows(&dir, "dedup")
+            .await
+            .iter()
+            .all(|(_, refs)| *refs == 0)
+    );
+    // Within the grace period nothing goes.
+    assert_eq!(storage.collect_chunks().await.unwrap(), 0);
+    assert_eq!(chunk_files(&dir, "dedup"), files);
+    storage.set_chunk_grace(std::time::Duration::ZERO);
+    assert_eq!(storage.collect_chunks().await.unwrap(), files.len());
+    assert_eq!(chunk_files(&dir, "dedup"), Vec::<String>::new());
+    assert_eq!(chunk_rows(&dir, "dedup").await, Vec::new());
+    // The other bucket's chunks are still referred to.
+    assert_eq!(chunk_files(&dir, "dedup2"), others);
+    let read = client.send(Method::GET, "/dedup2/a", &[], vec![]).await;
+    assert_eq!(read.body, data);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn chunked_copies_and_completions_move_no_bytes() {
+    let (client, storage, dir) = chunk_setup().await;
+    let data = noise(5 * 1024 * 1024 + 99, 11);
+    client
+        .send(Method::PUT, "/dedup/src", &[], data.clone())
+        .await;
+    let files = chunk_files(&dir, "dedup");
+    let copied = client
+        .send(
+            Method::PUT,
+            "/dedup/dst",
+            &[("x-amz-copy-source", "/dedup/src")],
+            vec![],
+        )
+        .await;
+    assert_eq!(copied.status, StatusCode::OK, "{}", copied.text());
+    assert_eq!(chunk_files(&dir, "dedup"), files);
+    assert!(
+        chunk_rows(&dir, "dedup")
+            .await
+            .iter()
+            .all(|(_, refs)| *refs == 2)
+    );
+    let read = client.send(Method::GET, "/dedup/dst", &[], vec![]).await;
+    assert_eq!(read.body, data);
+    assert_eq!(read.header("etag"), format!("\"{}\"", hex(&md5_of(&data))));
+    // Into another bucket the data is written again under that bucket's keys.
+    let across = client
+        .send(
+            Method::PUT,
+            "/dedup2/dst",
+            &[("x-amz-copy-source", "/dedup/src")],
+            vec![],
+        )
+        .await;
+    assert_eq!(across.status, StatusCode::OK, "{}", across.text());
+    assert_eq!(chunk_files(&dir, "dedup2").len(), files.len());
+    let read = client.send(Method::GET, "/dedup2/dst", &[], vec![]).await;
+    assert_eq!(read.body, data);
+
+    // Parts are chunked as they arrive; completion joins their manifests.
+    let created = client
+        .send(Method::POST, "/dedup/big?uploads", &[], vec![])
+        .await
+        .text();
+    let upload = created
+        .split("<UploadId>")
+        .nth(1)
+        .and_then(|t| t.split('<').next())
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    let tail = noise(1000, 13);
+    let mut etags = Vec::new();
+    for (number, part) in [(1, &data), (2, &tail)] {
+        let reply = client
+            .send(
+                Method::PUT,
+                &format!("/dedup/big?partNumber={number}&uploadId={upload}"),
+                &[],
+                part.clone(),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        etags.push(reply.header("etag").to_owned());
+    }
+    // The first part is the same data as `src`: only the tail adds a chunk.
+    let before = chunk_files(&dir, "dedup");
+    assert_eq!(before.len(), files.len() + 1);
+    let document = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+        etags[0], etags[1]
+    );
+    let done = client
+        .send(
+            Method::POST,
+            &format!("/dedup/big?uploadId={upload}"),
+            &[],
+            document.into_bytes(),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text());
+    assert_eq!(chunk_files(&dir, "dedup"), before);
+    let rows = chunk_rows(&dir, "dedup").await;
+    assert!(rows.iter().all(|(_, refs)| *refs >= 1), "{rows:?}");
+    assert_eq!(rows.iter().map(|(_, refs)| refs).sum::<i64>(), {
+        let n = i64::try_from(files.len()).unwrap();
+        3 * n + 1
+    });
+    let mut whole = data.clone();
+    whole.extend_from_slice(&tail);
+    let read = client.send(Method::GET, "/dedup/big", &[], vec![]).await;
+    assert_eq!(read.body, whole);
+    let across_parts = client
+        .send(
+            Method::GET,
+            "/dedup/big",
+            &[("range", "bytes=5242870-5243000")],
+            vec![],
+        )
+        .await;
+    assert_eq!(across_parts.body, whole[5_242_870..=5_243_000]);
+    // A copy of a multipart object gets the MD5 of its data as `ETag`.
+    let copied = client
+        .send(
+            Method::PUT,
+            "/dedup/big-copy",
+            &[("x-amz-copy-source", "/dedup/big")],
+            vec![],
+        )
+        .await;
+    assert!(
+        copied.text().contains(&hex(&md5_of(&whole))),
+        "{}",
+        copied.text()
+    );
+    assert_eq!(chunk_files(&dir, "dedup"), before);
+
+    // An aborted upload drops its parts' references.
+    let created = client
+        .send(Method::POST, "/dedup/gone?uploads", &[], vec![])
+        .await
+        .text();
+    let upload = created
+        .split("<UploadId>")
+        .nth(1)
+        .and_then(|t| t.split('<').next())
+        .unwrap_or_default()
+        .to_owned();
+    let lonely = noise(2000, 17);
+    client
+        .send(
+            Method::PUT,
+            &format!("/dedup/gone?partNumber=1&uploadId={upload}"),
+            &[],
+            lonely,
+        )
+        .await;
+    assert!(chunk_rows(&dir, "dedup").await.iter().all(|(_, r)| *r >= 1));
+    client
+        .send(
+            Method::DELETE,
+            &format!("/dedup/gone?uploadId={upload}"),
+            &[],
+            vec![],
+        )
+        .await;
+    let zero = chunk_rows(&dir, "dedup")
+        .await
+        .into_iter()
+        .filter(|(_, refs)| *refs == 0)
+        .count();
+    assert_eq!(zero, 1);
+    storage.set_chunk_grace(std::time::Duration::ZERO);
+    assert_eq!(storage.collect_chunks().await.unwrap(), 1);
+    assert_eq!(chunk_files(&dir, "dedup"), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn blob_objects_stay_readable_once_chunks_are_on() {
+    let (client, storage, dir) = setup().await;
+    sync_chunked(&storage, &CHUNK_BUCKETS, 0, &[]).await;
+    let data = noise(300_000, 19);
+    client
+        .send(Method::PUT, "/dedup/old", &[], data.clone())
+        .await;
+    assert_eq!(chunk_files(&dir, "dedup"), Vec::<String>::new());
+    sync_chunked(&storage, &CHUNK_BUCKETS, 0, &["dedup"]).await;
+    let read = client.send(Method::GET, "/dedup/old", &[], vec![]).await;
+    assert_eq!(read.body, data);
+    let range = client
+        .send(
+            Method::GET,
+            "/dedup/old",
+            &[("range", "bytes=70000-70009")],
+            vec![],
+        )
+        .await;
+    assert_eq!(range.body, data[70_000..70_010]);
+    // A copy of a blob object within the bucket is written as chunks.
+    client
+        .send(
+            Method::PUT,
+            "/dedup/new",
+            &[("x-amz-copy-source", "/dedup/old")],
+            vec![],
+        )
+        .await;
+    assert_eq!(chunk_files(&dir, "dedup").len(), 1);
+    let read = client.send(Method::GET, "/dedup/new", &[], vec![]).await;
+    assert_eq!(read.body, data);
+    // Deleting the blob object removes its blob.
+    client.send(Method::DELETE, "/dedup/old", &[], vec![]).await;
+    assert_eq!(storage.collect_garbage().await.unwrap(), 0);
+    let blobs: usize = std::fs::read_dir(dir.join("blobs"))
+        .unwrap()
+        .flatten()
+        .map(|d| std::fs::read_dir(d.path()).unwrap().count())
+        .sum();
+    assert_eq!(blobs, 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn orphan_chunk_files_are_swept_after_the_grace_period() {
+    let (client, storage, dir) = chunk_setup().await;
+    client
+        .send(Method::PUT, "/dedup/kept", &[], b"kept".to_vec())
+        .await;
+    let kept = chunk_files(&dir, "dedup");
+    assert_eq!(kept.len(), 1);
+    // A crash between writing a chunk and committing leaves a file without a row.
+    let orphan = "ab".repeat(32);
+    let shard = dir
+        .join("buckets")
+        .join(bucket_id("dedup", 0).to_string())
+        .join("chunks")
+        .join("ab");
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&orphan), b"left over").unwrap();
+    std::fs::write(shard.join("not-a-chunk"), b"x").unwrap();
+    assert_eq!(storage.collect_chunks().await.unwrap(), 0);
+    assert!(shard.join(&orphan).exists());
+    storage.set_chunk_grace(std::time::Duration::ZERO);
+    assert_eq!(storage.collect_chunks().await.unwrap(), 1);
+    assert!(!shard.join(&orphan).exists());
+    assert!(shard.join("not-a-chunk").exists());
+    std::fs::remove_file(shard.join("not-a-chunk")).unwrap();
+    assert_eq!(chunk_files(&dir, "dedup"), kept);
+    let read = client.send(Method::GET, "/dedup/kept", &[], vec![]).await;
+    assert_eq!(read.body, b"kept");
+    // An empty object has no chunks.
+    client.send(Method::PUT, "/dedup/empty", &[], vec![]).await;
+    let empty = client.send(Method::GET, "/dedup/empty", &[], vec![]).await;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_eq!(empty.body, Vec::<u8>::new());
+    assert_eq!(chunk_files(&dir, "dedup"), kept);
     let _ = std::fs::remove_dir_all(dir);
 }

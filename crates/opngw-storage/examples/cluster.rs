@@ -98,6 +98,9 @@ async fn node(path: &Path) -> Result<(), Error> {
                 name: "dev".to_owned(),
                 tenant,
                 key: [42; 32],
+                chunk_key: [43; 32],
+                // Replication moves blobs only until opngw ADR-0161 §4.
+                chunks: false,
             }],
             vec![AccessKey {
                 id: "AKDEV".to_owned(),

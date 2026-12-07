@@ -41,8 +41,13 @@ impl Row {
     ///
     /// # Errors
     ///
-    /// Returns [`MetaError::Corrupt`] for a malformed blob list.
+    /// Returns [`MetaError::Corrupt`] for a malformed blob list, and
+    /// [`MetaError::ChunksNotReplicated`] for a row stored as chunks: replication moves blobs only
+    /// until opngw ADR-0161 §4 is in place, and must not apply such a row without its chunks.
     pub fn blobs(&self) -> MetaResult<Vec<(Uuid, u64)>> {
+        if super::is_manifest(&self.blobs) {
+            return Err(MetaError::ChunksNotReplicated);
+        }
         decode_blobs(&self.blobs)
     }
 }
@@ -330,13 +335,16 @@ impl Meta {
     ///
     /// # Errors
     ///
-    /// Returns database errors.
+    /// Returns [`MetaError::ChunksNotReplicated`] for a state with chunk manifests, or database
+    /// errors.
     pub async fn apply_key(
         &self,
         bucket: &str,
         state: &KeyState,
         rule: ApplyRule,
     ) -> MetaResult<Option<Vec<Uuid>>> {
+        // Refuses states with chunk manifests before anything is written.
+        state.blobs()?;
         let mut tx = self.write(bucket).await?;
         let local: i64 = sqlx::query_scalar("SELECT rev FROM revs WHERE bucket = ? AND name = ?")
             .bind(bucket)
@@ -787,6 +795,7 @@ mod tests {
             etag: "e".to_owned(),
             headers: crate::meta::Headers::new(),
             blobs: vec![(blob, 3)],
+            chunks: None,
             modified: 1,
         }
     }
